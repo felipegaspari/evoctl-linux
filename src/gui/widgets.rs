@@ -58,24 +58,15 @@ pub fn weak(text: impl Into<String>) -> RichText {
     RichText::new(text).color(WEAK)
 }
 
-/// Card background. Returns true when pressed anywhere inside.
-pub fn card(ui: &mut Ui, rect: Rect, selected: Option<Color32>) -> bool {
-    let stroke = match selected {
-        Some(color) => Stroke::new(1.5, color),
-        None => Stroke::new(1.0, LINE),
-    };
+/// Card background.
+pub fn card(ui: &mut Ui, rect: Rect) {
     ui.painter().rect(
         rect,
         CornerRadius::same(12),
         CARD,
-        stroke,
+        Stroke::new(1.0, LINE),
         StrokeKind::Inside,
     );
-    pressed(ui, rect)
-}
-
-pub fn pressed(ui: &Ui, rect: Rect) -> bool {
-    ui.rect_contains_pointer(rect) && ui.input(|i| i.pointer.any_pressed())
 }
 
 /// Below this level faders are compressed: the useful range gets most of the travel.

@@ -23,9 +23,8 @@ Audient's own software is Windows/macOS only. `evoctl` changes the same settings
 - **Meters** (EVO 8): level of each input and of the computer, with a red light that stays on after clipping.
 - **Loopback** (EVO 8): choose what apps record from the loopback channels.
 - **Monitor mix** (EVO 4): blend of inputs and computer.
-- **Presets**: save and load, or load automatically when the device is connected.
+- **Presets**: save and load. The default one can load when the app opens or when you log in.
 - **Follows the hardware**: changes made on the device show up in the app.
-- **Keyboard** control for everything on the screen.
 
 ## Device support
 
@@ -99,7 +98,7 @@ sudo ./kmod/uninstall.sh
 ./uninstall.sh
 ```
 
-Presets stay in `~/.config/evoctl/` (`$XDG_CONFIG_HOME/evoctl/`, migrating existing files from `~/.config/audient-evo-py/`). If a default preset (`config.json`) exists, opening the app loads it automatically.
+Presets stay in `~/.config/evoctl/` (`$XDG_CONFIG_HOME/evoctl/`, migrating existing files from `~/.config/audient-evo-py/`). The default preset is `config.json`: **Save** with the name `config` creates it.
 
 <details>
 <summary>Advanced: SSH access, EVO 8 channels in PipeWire</summary>
@@ -122,7 +121,7 @@ Open **EVO Control** from the menu, or run `evoctl`.
 
 - Drag a fader or use the wheel. A click alone never moves it.
 - Click a value to type it.
-- Opening the app changes nothing on the device.
+- Opening the app changes nothing on the device, unless **Settings** says to load the default preset.
 
 Each channel has two parts:
 
@@ -138,6 +137,7 @@ Each channel has two parts:
 - **Loopback records**: what apps get on capture channels 5|6.
 - **Smartgain** (EVO 8): choose inputs, press **Start**, play the loudest part. Their gain faders turn amber until it is done. Pressing the button on the device works too.
 - **Rate & Quantum**: `Auto` lets apps choose. A fixed rate or quantum applies through PipeWire and is saved in presets. Both controls are hidden on systems without PipeWire.
+- **Settings**: "Load default preset when the app opens" (on by default) and "Load default preset on login" (applies it at login without opening the window).
 
 ### Two mixes on EVO 8
 
@@ -149,21 +149,6 @@ Each output plays its own mix. For example, more voice for a singer on output 3|
 Turn on `3|4 same as 1|2` to hear the first mix on both. Turn it off and 3|4 gets its own back.
 
 On EVO 4 the mix is only heard in the loopback recording. Use **Monitor mix** for what you hear.
-
-### Keyboard
-
-| Key | Action |
-|-----|--------|
-| arrows, `hjkl` | move selection |
-| `[` `]` / `{` `}` | adjust by 1 / 5 steps |
-| `0`-`9` `.` `-`, `Enter` | type a value |
-| `m` | mute: input on Gain, mix on Pan and fader |
-| `s` | solo |
-| `P` | 48V |
-| `g` | Smartgain on the selected input (EVO 8) |
-| `Tab` | other mix (EVO 8) |
-| `Ctrl+S` / `Ctrl+O` | save / load preset |
-| `q` | quit |
 
 ## Command line
 

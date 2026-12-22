@@ -241,6 +241,13 @@ pub fn status_json(status: &Status, spec: &DeviceSpec) -> Map<String, Value> {
     map
 }
 
+/// App settings, shared by every device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settings {
+    /// Apply the default preset when the app connects.
+    pub load_on_open: bool,
+}
+
 /// Config directory. Presets are visible `*.json` files; the mixer shadow is hidden.
 #[derive(Debug, Clone)]
 pub struct Store(pub PathBuf);
@@ -266,6 +273,24 @@ impl Store {
 
     pub fn mixer_file(&self, spec: &DeviceSpec) -> PathBuf {
         self.dir(spec).join(".mixer-state.json")
+    }
+
+    fn settings_file(&self) -> PathBuf {
+        self.0.join("settings.json")
+    }
+
+    /// Missing or unreadable: defaults.
+    pub fn settings(&self) -> Settings {
+        let data = read_json(&self.settings_file()).unwrap_or(Value::Null);
+        let load_on_open = flag(&data, "load_on_open").ok().flatten();
+        Settings {
+            load_on_open: load_on_open.unwrap_or(true),
+        }
+    }
+
+    pub fn save_settings(&self, settings: &Settings) -> io::Result<()> {
+        let data = json!({"version": 1, "load_on_open": settings.load_on_open});
+        write_json(&self.settings_file(), &data)
     }
 
     /// Path for a preset typed by the user.
@@ -525,6 +550,20 @@ mod tests {
 
         // Loading on a system without PipeWire must succeed.
         store.load(&mut evo, &Clock::Unavailable, &path).unwrap();
+    }
+
+    #[test]
+    fn settings_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store(dir.path().to_path_buf());
+        assert!(store.settings().load_on_open);
+        let off = Settings {
+            load_on_open: false,
+        };
+        store.save_settings(&off).unwrap();
+        assert_eq!(store.settings(), off);
+        fs::write(dir.path().join("settings.json"), "broken").unwrap();
+        assert!(store.settings().load_on_open);
     }
 
     #[test]

@@ -1,6 +1,5 @@
 //! Graphical interface.
 
-mod keys;
 mod widgets;
 
 use std::time::Duration;
@@ -49,6 +48,7 @@ type Selection = (Channel, Control);
 enum Dialog {
     Save { name: String, fresh: bool },
     Load { cursor: usize },
+    Settings,
 }
 
 enum Link {
@@ -71,9 +71,6 @@ pub struct App {
     meters: Vec<Meter>,
     /// Mix on screen.
     mix: usize,
-    sel: Selection,
-    /// Value being typed for the selected control.
-    dial: String,
     dialog: Option<Dialog>,
     toast: Option<(String, bool, f64)>,
     /// Inputs chosen for Smartgain, before starting it.
@@ -157,8 +154,6 @@ impl App {
             mixer_guess: false,
             meters: Vec::new(),
             mix: 0,
-            sel: (Channel::Input(0), Control::Gain),
-            dial: String::new(),
             dialog: None,
             toast: None,
             pick: None,
@@ -195,13 +190,11 @@ impl App {
                     self.mixer = Mixer::new(spec);
                     self.meters.clear();
                     self.mix = 0;
-                    self.sel = (Channel::Input(0), Control::Gain);
-                    self.dial.clear();
                     self.pick = None;
                     if !self.loaded_startup {
                         self.loaded_startup = true;
                         let default = self.store.default_preset(spec);
-                        if default.exists() {
+                        if self.store.settings().load_on_open && default.exists() {
                             self.send(Cmd::Load(default));
                         }
                     }
@@ -209,8 +202,9 @@ impl App {
                 Event::Disconnected(problem) => {
                     self.link = Link::Down(problem);
                     self.status = None;
-                    self.dialog = None;
-                    self.dial.clear();
+                    if !matches!(self.dialog, Some(Dialog::Settings)) {
+                        self.dialog = None;
+                    }
                 }
                 // Older readings would make a moving slider jump back.
                 Event::Status { seq, status } => {
@@ -245,7 +239,6 @@ impl App {
                 Event::Message { text, error } => self.notify(text, error, now),
             }
         }
-        self.fix_selection();
     }
 
     fn update_meters(&mut self, ctx: &Context) {
@@ -305,35 +298,6 @@ impl App {
         }
         strips.extend((0..spec.mixer_sources()).map(Channel::Computer));
         strips
-    }
-
-    /// Every column, left to right.
-    fn channels(&self, spec: Spec) -> Vec<Channel> {
-        let mut all = self.strips(spec);
-        all.extend((0..spec.num_output_pairs).map(Channel::Output));
-        all.extend(spec.has_monitor.then_some(Channel::Monitor));
-        all
-    }
-
-    /// Linking replaces columns: keep the selection on the same input.
-    fn fix_selection(&mut self) {
-        let (channel, control) = self.sel;
-        let channel = match channel {
-            Channel::Input(i) if self.is_linked(i / 2) => Channel::Pair(i / 2),
-            Channel::Pair(p) if self.is_ready() && !self.is_linked(p) => Channel::Input(p * 2),
-            _ => return,
-        };
-        self.dial.clear();
-        self.select(channel, control);
-    }
-
-    /// Keeps `control` if the channel has it.
-    fn select(&mut self, channel: Channel, control: Control) {
-        let controls = channel.controls();
-        let is_pan = |c: &Control| !matches!(c, Control::Gain | Control::Level);
-        let same = controls.iter().find(|c| **c == control);
-        let similar = controls.iter().find(|c| is_pan(c) && is_pan(&control));
-        self.sel = (channel, *same.or(similar).unwrap_or(&Control::Level));
     }
 
     /// Mixer channels behind a column.
@@ -489,7 +453,6 @@ impl App {
             self.mixer.link(pair, on);
             self.send(Cmd::Mixer(self.mixer.clone()));
         }
-        self.fix_selection();
     }
 
     fn toggle_follow(&mut self) {
@@ -554,7 +517,6 @@ impl App {
         let now = ui.input(|i| i.time);
         self.receive(now);
         self.update_meters(ui.ctx());
-        self.handle_keys(ui.ctx(), now);
 
         let bar = Frame::new()
             .fill(BG)
@@ -603,6 +565,9 @@ impl App {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let ready = self.is_ready();
+                if ui.button("Settings").clicked() {
+                    self.dialog = Some(Dialog::Settings);
+                }
                 if ui.add_enabled(ready, Button::new("Load")).clicked() {
                     self.open_load();
                 }
@@ -618,11 +583,7 @@ impl App {
                     let button = ui.add_enabled(idle, Button::new("Smartgain"));
                     let button = button.on_hover_text("Set the gain of inputs automatically.");
                     if button.clicked() {
-                        let mut pick = vec![false; spec.num_inputs];
-                        Self::inputs_of(self.sel.0)
-                            .into_iter()
-                            .for_each(|i| pick[i] = true);
-                        self.pick = Some(pick);
+                        self.pick = Some(vec![false; spec.num_inputs]);
                     }
                 }
                 ui.add_space(8.0);
@@ -648,7 +609,6 @@ impl App {
             widgets::segments(ui, &[labels.join(" and ")], 0, TEXT);
         } else if let Some(m) = widgets::segments(ui, &labels, self.mix, TEXT) {
             self.mix = m;
-            self.dial.clear();
         }
         let mut follow = self.mixer.follow;
         let same = ui.add_enabled(
@@ -816,26 +776,11 @@ impl App {
             if self.toast.as_ref().is_some_and(|t| t.2 <= now) {
                 self.toast = None;
             }
-            if !self.dial.is_empty() {
-                ui.label(RichText::new(&self.dial).color(AMBER).monospace().strong());
-                ui.label(weak("Enter set   Esc cancel"));
-            } else if let Some((text, error, until)) = &self.toast {
+            if let Some((text, error, until)) = &self.toast {
                 ui.label(RichText::new(text).color(if *error { RED } else { TEXT }));
                 let left = Duration::from_secs_f64((until - now).max(0.0));
                 ui.ctx().request_repaint_after(left);
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let two_mixes = self.spec().is_some_and(|s| s.num_output_pairs > 1);
-                let tab = if two_mixes { "   Tab mix" } else { "" };
-                let smart_ok = self.spec().is_some_and(|s| s.has_smartgain);
-                let smart = if smart_ok { "   g Smartgain" } else { "" };
-                let hints = format!(
-                    "arrows move   [ ] {{ }} adjust   0-9 type   m mute   s solo   P 48V{smart}{tab}"
-                );
-                if self.is_ready() {
-                    ui.label(weak(hints).size(12.0));
-                }
-            });
         });
     }
 
@@ -922,10 +867,7 @@ impl App {
     }
 
     fn strip_card(&mut self, ui: &mut Ui, spec: Spec, channel: Channel, rect: Rect) {
-        let selected = (self.sel.0 == channel).then_some(channel.color());
-        if widgets::card(ui, rect, selected) {
-            self.pick(channel, self.sel.1);
-        }
+        widgets::card(ui, rect);
         let zones = Zones::new(rect);
         let title = channel.title();
         at(ui, zones.title, |ui| {
@@ -982,34 +924,15 @@ impl App {
         });
     }
 
-    /// Selects by mouse.
-    fn pick(&mut self, channel: Channel, control: Control) {
-        if self.dialog.is_none() {
-            self.select(channel, control);
-            self.dial.clear();
-        }
-    }
-
-    fn label_color(&self, sel: Selection) -> Color32 {
-        if self.sel == sel { sel.0.color() } else { WEAK }
-    }
-
     fn input_zone(&mut self, ui: &mut Ui, spec: Spec, channel: Channel) {
         let sel = (channel, Control::Gain);
-        if widgets::pressed(ui, ui.max_rect()) {
-            self.pick(channel, Control::Gain);
-        }
         let title = channel.title();
         let name = format!("{title} gain");
         let (lo, hi, step, unit) = scale(spec, sel);
         let mut value = self.value(spec, sel);
         let mut changed = false;
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Gain")
-                    .size(12.5)
-                    .color(self.label_color(sel)),
-            );
+            ui.label(RichText::new("Gain").size(12.5).color(WEAK));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 changed |= widgets::value_box(ui, 60.0, &mut value, lo..=hi, step, unit, &name);
             });
@@ -1075,32 +998,20 @@ impl App {
                     let name = format!("{title} {}", control.label());
                     let (lo, hi, step, unit) = scale(spec, sel);
                     let mut value = self.value(spec, sel);
-                    let r = Rect::from_min_size(ui.cursor().min, vec2(width, 24.0));
-                    if widgets::pressed(ui, r) {
-                        self.pick(channel, control);
-                    }
                     if widgets::value_box(ui, width, &mut value, lo..=hi, step, unit, &name) {
                         self.set_value(spec, sel, value);
-                    }
-                    if self.sel == sel {
-                        let stroke = egui::Stroke::new(1.0, channel.color());
-                        let kind = egui::StrokeKind::Inside;
-                        ui.painter().rect_stroke(r, widgets::RADIUS, stroke, kind);
                     }
                 }
             });
             return;
         }
         let sel = (channel, Control::Pan);
-        if widgets::pressed(ui, ui.max_rect()) {
-            self.pick(channel, Control::Pan);
-        }
         let name = format!("{title} pan");
         let (lo, hi, step, unit) = scale(spec, sel);
         let mut value = self.value(spec, sel);
         let mut changed = false;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Pan").size(12.5).color(self.label_color(sel)));
+            ui.label(RichText::new("Pan").size(12.5).color(WEAK));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 changed |= widgets::value_box(ui, 60.0, &mut value, lo..=hi, step, unit, &name);
             });
@@ -1131,9 +1042,6 @@ impl App {
         let name = format!("{} level", channel.title());
         let (lo, hi, step, unit) = scale(spec, sel);
         let mut value = self.value(spec, sel);
-        if widgets::pressed(ui, zones.fader.union(zones.value)) {
-            self.pick(channel, Control::Level);
-        }
         let mut changed = at(ui, zones.fader, |ui| {
             Fader {
                 label: &name,
@@ -1149,12 +1057,6 @@ impl App {
             let width = ui.available_width();
             widgets::value_box(ui, width, &mut value, lo..=hi, step, unit, &name)
         });
-        if self.sel == sel {
-            let stroke = egui::Stroke::new(1.0, channel.color());
-            let kind = egui::StrokeKind::Inside;
-            ui.painter()
-                .rect_stroke(zones.value, widgets::RADIUS, stroke, kind);
-        }
         if changed {
             self.set_value(spec, sel, value);
         }
@@ -1166,10 +1068,7 @@ impl App {
         let upper = Rect::from_min_max(rect.min, pos2(rect.right(), split - 4.0));
         let lower = Rect::from_min_max(pos2(rect.left(), split + 4.0), rect.max);
 
-        let monitor = self.sel.0 == Channel::Monitor;
-        if widgets::card(ui, upper, monitor.then_some(GREEN)) && spec.has_monitor {
-            self.pick(Channel::Monitor, Control::Level);
-        }
+        widgets::card(ui, upper);
         at(ui, upper.shrink2(vec2(12.0, 8.0)), |ui| {
             if spec.has_monitor {
                 self.monitor(ui, spec);
@@ -1179,8 +1078,7 @@ impl App {
         });
 
         let outputs = spec.num_output_pairs;
-        let selected = matches!(self.sel.0, Channel::Output(_));
-        widgets::card(ui, lower, selected.then_some(GREEN));
+        widgets::card(ui, lower);
         let width = rect.width() / outputs as f32;
         for i in 0..outputs {
             let channel = Channel::Output(i);
@@ -1306,7 +1204,58 @@ impl App {
         self.dialog = Some(Dialog::Load { cursor: 0 });
     }
 
+    fn settings_dialog(&mut self, ctx: &Context) {
+        let mut done = false;
+        let frame = Frame::window(&ctx.global_style()).inner_margin(Margin::same(20));
+        let modal = Modal::new(egui::Id::unique("settings"))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.label(RichText::new("Settings").size(18.0).strong());
+                ui.add_space(4.0);
+                let mut settings = self.store.settings();
+                let open = egui::Checkbox::new(
+                    &mut settings.load_on_open,
+                    "Load default preset when the app opens",
+                );
+                if ui.add(open).changed()
+                    && let Err(e) = self.store.save_settings(&settings)
+                {
+                    let now = ui.input(|i| i.time);
+                    self.notify(format!("Cannot save settings: {e}"), true, now);
+                }
+                if !self.demo {
+                    let mut on = autostart_enabled();
+                    let login = ui
+                        .add(egui::Checkbox::new(&mut on, "Load default preset on login"))
+                        .on_hover_text("Applies it without opening the window.");
+                    if login.changed()
+                        && let Err(e) = set_autostart(on)
+                    {
+                        let now = ui.input(|i| i.time);
+                        self.notify(format!("Autostart error: {e}"), true, now);
+                    }
+                }
+                ui.add_space(4.0);
+                let text = match self.spec().map(|s| self.store.default_preset(s)) {
+                    Some(path) if path.exists() => format!("Default preset: {}", path.display()),
+                    _ => "No default preset yet: Save with the name \"config\" creates it.".into(),
+                };
+                ui.label(weak(text).size(12.0));
+                ui.add_space(8.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    done |= ui.button("Close").clicked();
+                });
+            });
+        if done || modal.should_close() {
+            self.dialog = None;
+        }
+    }
+
     fn dialog(&mut self, ctx: &Context) {
+        if matches!(self.dialog, Some(Dialog::Settings)) {
+            return self.settings_dialog(ctx);
+        }
         let (Some(spec), Some(mut dialog)) = (self.spec(), self.dialog.take()) else {
             return;
         };
@@ -1382,21 +1331,6 @@ impl App {
                                 *cursor = i;
                             }
                         }
-                        if !self.demo {
-                            ui.add_space(4.0);
-                            let mut on = autostart_enabled();
-                            let cb = ui
-                                .add(egui::Checkbox::new(&mut on, "Load default preset on login"))
-                                .on_hover_text(
-                                    "Runs `evoctl load` automatically when your session starts.",
-                                );
-                            if cb.changed()
-                                && let Err(e) = set_autostart(on)
-                            {
-                                let now = ctx.input(|i| i.time);
-                                self.notify(format!("Autostart error: {e}"), true, now);
-                            }
-                        }
                         let go = dialog_buttons(ui, "Load", !presets.is_empty(), &mut done);
                         if let Some(name) = presets.get(*cursor)
                             && (go || enter)
@@ -1405,6 +1339,7 @@ impl App {
                             cmd = Some(Cmd::Load(path));
                         }
                     }
+                    Dialog::Settings => {}
                 }
             });
         done |= modal.should_close();
