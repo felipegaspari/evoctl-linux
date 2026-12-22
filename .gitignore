@@ -1,0 +1,13 @@
+.claude/
+.codex/
+
+target/
+
+.env
+.env.*
+
+*.dll
+
+Dockerfile
+docker-compose.yml
+.dockerignore

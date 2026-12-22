@@ -1,0 +1,38 @@
+[package]
+name = "evoctl"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Linux controller for Audient EVO USB audio interfaces"
+license = "Unlicense"
+publish = false
+
+[lib]
+name = "evo"
+
+[[bin]]
+name = "evoctl"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6", features = ["string"] }
+eframe = { version = "0.38", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "wayland",
+    "x11",
+] }
+libc = "0.2"
+serde_json = { version = "1", features = ["preserve_order"] }
+tempfile = "3"
+
+[dev-dependencies]
+egui_kittest = { version = "0.38", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,16 @@
+[Unit]
+Description=Load Audient EVO8 configuration on device connection
+ConditionPathExists=/dev/evo8
+ConditionPathExists=%h/.config/audient-evo-py/evo8/config.json
+StartLimitIntervalSec=60
+StartLimitBurst=8
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/evoctl --device evo8 load
+# At login the service can start before the session gets access to the device.
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

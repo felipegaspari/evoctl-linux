@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=EVO Control
+Comment=Control Audient EVO audio interfaces
+Comment[es]=Controla interfaces de audio Audient EVO
+Exec=@BIN@
+Icon=evoctl
+Terminal=false
+Categories=AudioVideo;Audio;Mixer;
+Keywords=audient;evo;mixer;gain;phantom;
+StartupWMClass=evoctl
