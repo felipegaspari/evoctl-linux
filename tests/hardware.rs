@@ -8,7 +8,7 @@
 use std::thread::sleep;
 use std::time::Duration;
 
-use evo::controller::{Controller, Input, PEAK_MIN, Status};
+use evo::controller::{Controller, Input, PEAK_MIN, Phase, Status};
 use evo::device::{DeviceSpec, Target, VOL_MIN, detect};
 use evo::transport::{
     EU_INPUT, EU_LOOPBACK, EU_MONITOR, FU_INPUT, FU_OUTPUT, KmodTransport, Transport, mute_address,
@@ -240,6 +240,25 @@ fn phantom() {
             }
         }
         sleep(Duration::from_secs(3));
+    });
+}
+
+/// Starts and cancels it: no signal needed. The gain moves meanwhile, then is restored.
+#[test]
+#[ignore = "needs hardware"]
+fn smartgain() {
+    each_device(|evo| {
+        if evo.spec.has_smartgain {
+            evo.start_smartgain(&[0]).unwrap();
+            sleep(Duration::from_millis(500));
+            let sg = evo.smartgain().unwrap();
+            assert_eq!(sg.phase, Phase::Listening);
+            assert!(sg.inputs[0]);
+            evo.stop_smartgain().unwrap();
+            let sg = settled(evo).smartgain.unwrap();
+            assert_eq!(sg.phase, Phase::Idle);
+            assert!(sg.inputs.iter().all(|on| !on));
+        }
     });
 }
 

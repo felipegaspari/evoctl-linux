@@ -7,5 +7,6 @@ pub mod controller;
 pub mod device;
 pub mod diag;
 pub mod gui;
+pub mod rate;
 pub mod transport;
 pub mod worker;

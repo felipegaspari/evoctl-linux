@@ -12,8 +12,9 @@ use eframe::egui::{
 
 use crate::backend::{Backend, Problem};
 use crate::config::{Mixer, Store, Strip};
-use crate::controller::Status;
+use crate::controller::{Phase, Smartgain, Status};
 use crate::device::{DeviceSpec, MIX_MAX, MIX_MIN, Target, VOL_MAX, VOL_MIN, pair_label};
+use crate::rate::{self, RATES, Rate};
 use crate::worker::{Cmd, Event, Worker};
 use widgets::{AMBER, BG, BLUE, CYAN, Fader, GREEN, LINE, Meter, RED, TEXT, Unit, WEAK, weak};
 
@@ -75,6 +76,10 @@ pub struct App {
     dial: String,
     dialog: Option<Dialog>,
     toast: Option<(String, bool, f64)>,
+    /// Inputs chosen for Smartgain, before starting it.
+    pick: Option<Vec<bool>>,
+    /// `None`: PipeWire is not available.
+    rate: Option<Rate>,
 }
 
 impl Channel {
@@ -154,6 +159,8 @@ impl App {
             dial: String::new(),
             dialog: None,
             toast: None,
+            pick: None,
+            rate: None,
         }
     }
 
@@ -187,6 +194,7 @@ impl App {
                     self.mix = 0;
                     self.sel = (Channel::Input(0), Control::Gain);
                     self.dial.clear();
+                    self.pick = None;
                 }
                 Event::Disconnected(problem) => {
                     self.link = Link::Down(problem);
@@ -197,6 +205,19 @@ impl App {
                 // Older readings would make a moving slider jump back.
                 Event::Status { seq, status } => {
                     if self.worker.as_ref().is_some_and(|w| w.seq == seq) {
+                        let was = self.smartgain().map(|s| s.phase);
+                        if let Some(sg) = &status.smartgain
+                            && sg.phase == Phase::Done
+                            && was != Some(Phase::Done)
+                        {
+                            let set: Vec<_> = (0..sg.inputs.len())
+                                .filter(|i| sg.inputs[*i])
+                                .map(|i| {
+                                    format!("Input {} {:+.0} dB", i + 1, status.inputs[i].gain)
+                                })
+                                .collect();
+                            self.notify(format!("Smartgain done: {}", set.join(", ")), false, now);
+                        }
                         self.status = Some(status);
                     }
                 }
@@ -210,6 +231,7 @@ impl App {
                     }
                 }
                 Event::NoMeters => self.meters.clear(),
+                Event::Rate(rate) => self.rate = rate,
                 Event::Message { text, error } => self.notify(text, error, now),
             }
         }
@@ -466,6 +488,56 @@ impl App {
         self.send(Cmd::Mixer(self.mixer.clone()));
     }
 
+    fn smartgain(&self) -> Option<&Smartgain> {
+        self.status.as_ref()?.smartgain.as_ref()
+    }
+
+    fn smartgain_phase(&self) -> Phase {
+        self.smartgain().map_or(Phase::Idle, |s| s.phase)
+    }
+
+    /// Chosen for Smartgain, or being set by it.
+    fn in_smartgain(&self, input: usize) -> bool {
+        let listening = self.smartgain_phase() == Phase::Listening
+            && self.smartgain().is_some_and(|s| s.inputs[input]);
+        listening || self.pick.as_ref().is_some_and(|p| p[input])
+    }
+
+    /// Inputs behind a column, for Smartgain and 48V.
+    fn inputs_of(channel: Channel) -> Vec<usize> {
+        match channel {
+            Channel::Input(i) => vec![i],
+            Channel::Pair(p) => vec![p * 2, p * 2 + 1],
+            _ => vec![],
+        }
+    }
+
+    fn start_smartgain(&mut self, inputs: Vec<usize>) {
+        self.pick = None;
+        if inputs.is_empty() {
+            return;
+        }
+        if let Some(status) = &mut self.status {
+            let mut chosen = vec![false; status.inputs.len()];
+            inputs.iter().for_each(|i| chosen[*i] = true);
+            status.smartgain = Some(Smartgain {
+                phase: Phase::Listening,
+                inputs: chosen,
+            });
+        }
+        self.send(Cmd::Smartgain(inputs));
+    }
+
+    fn stop_smartgain(&mut self) {
+        if let Some(sg) = self.status.as_mut().and_then(|s| s.smartgain.as_mut()) {
+            *sg = Smartgain {
+                phase: Phase::Idle,
+                inputs: vec![false; sg.inputs.len()],
+            };
+        }
+        self.send(Cmd::StopSmartgain);
+    }
+
     // -- layout --
 
     pub fn show(&mut self, ui: &mut Ui) {
@@ -514,7 +586,9 @@ impl App {
     fn header(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.set_min_height(36.0);
-            if let Some(spec) = self.spec().filter(|_| self.is_ready()) {
+            if let Some(spec) = self.spec().filter(|_| self.is_ready())
+                && !self.smartgain_bar(ui, spec)
+            {
                 self.mix_picker(ui, spec);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -524,6 +598,22 @@ impl App {
                 }
                 if ui.add_enabled(ready, Button::new("Save")).clicked() {
                     self.open_save();
+                }
+                ui.add_space(8.0);
+                if ready {
+                    self.rate_picker(ui);
+                }
+                if let Some(spec) = self.spec().filter(|s| ready && s.has_smartgain) {
+                    let idle = self.smartgain_phase() == Phase::Idle && self.pick.is_none();
+                    let button = ui.add_enabled(idle, Button::new("Smartgain"));
+                    let button = button.on_hover_text("Set the gain of inputs automatically.");
+                    if button.clicked() {
+                        let mut pick = vec![false; spec.num_inputs];
+                        Self::inputs_of(self.sel.0)
+                            .into_iter()
+                            .for_each(|i| pick[i] = true);
+                        self.pick = Some(pick);
+                    }
                 }
                 ui.add_space(8.0);
                 self.device_picker(ui);
@@ -558,6 +648,100 @@ impl App {
         let same = same.on_hover_text("Both outputs play one mix. 3|4 keeps its own for later.");
         if same.changed() {
             self.toggle_follow();
+        }
+    }
+
+    /// Replaces the mix picker while Smartgain is in use. False if it is not.
+    fn smartgain_bar(&mut self, ui: &mut Ui, spec: Spec) -> bool {
+        let phase = self.smartgain_phase();
+        let title = RichText::new("Smartgain").strong().size(15.0).color(AMBER);
+        match (phase, self.pick.clone()) {
+            (Phase::Idle | Phase::Done, None) => return false,
+            (Phase::Idle | Phase::Done, Some(mut pick)) => {
+                ui.label(title);
+                ui.label(weak("Inputs"));
+                for i in 0..spec.num_inputs {
+                    let name = format!("Smartgain input {}", i + 1);
+                    if widgets::toggle(ui, 30.0, &(i + 1).to_string(), &name, pick[i], AMBER) {
+                        let on = !pick[i];
+                        pick[i] = on;
+                        if self.is_linked(i / 2) {
+                            pick[i ^ 1] = on;
+                        }
+                    }
+                }
+                let chosen: Vec<_> = (0..pick.len()).filter(|i| pick[*i]).collect();
+                self.pick = Some(pick);
+                let start = ui.add_enabled(!chosen.is_empty(), Button::new("Start"));
+                if start.clicked() {
+                    self.start_smartgain(chosen);
+                } else if ui.button("Cancel").clicked() {
+                    self.pick = None;
+                }
+            }
+            (Phase::Choosing, _) => {
+                ui.label(title);
+                ui.label("Choose inputs on the device, then press Smartgain there.");
+                if ui.button("Cancel").clicked() {
+                    self.stop_smartgain();
+                }
+            }
+            (Phase::Listening, _) => {
+                ui.label(title);
+                ui.spinner();
+                ui.label("Listening: play or sing the loudest part.");
+                if ui.button("Cancel").clicked() {
+                    self.stop_smartgain();
+                }
+            }
+            (Phase::Failed, _) => {
+                ui.label(title);
+                let text = "Not enough signal. Check the cable, and 48V for condenser mics.";
+                ui.label(RichText::new(text).color(RED));
+                if ui.button("OK").clicked() {
+                    self.stop_smartgain();
+                }
+            }
+        }
+        true
+    }
+
+    fn rate_picker(&mut self, ui: &mut Ui) {
+        let Some(rate) = self.rate else {
+            let text = weak("Rate: no PipeWire");
+            ui.label(text)
+                .on_hover_text("The sample rate is set through PipeWire.");
+            return;
+        };
+        let text = match rate {
+            Rate {
+                forced: Some(r), ..
+            } => rate::label(r),
+            Rate {
+                running: Some(r), ..
+            } => format!("Auto ({})", rate::label(r)),
+            _ => "Auto".into(),
+        };
+        let mut choice = None;
+        let combo = ComboBox::from_label("Rate")
+            .selected_text(text)
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(rate.forced.is_none(), "Auto").clicked() {
+                    choice = Some(None);
+                }
+                for r in RATES {
+                    let on = rate.forced == Some(r);
+                    if ui.selectable_label(on, rate::label(r)).clicked() {
+                        choice = Some(Some(r));
+                    }
+                }
+            });
+        combo.response.on_hover_text(
+            "Sample rate, through PipeWire. Applies when audio starts. Auto: apps choose.",
+        );
+        if let Some(r) = choice {
+            self.rate = Some(Rate { forced: r, ..rate });
+            self.send(Cmd::Rate(r));
         }
     }
 
@@ -606,8 +790,10 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let two_mixes = self.spec().is_some_and(|s| s.num_output_pairs > 1);
                 let tab = if two_mixes { "   Tab mix" } else { "" };
+                let smart_ok = self.spec().is_some_and(|s| s.has_smartgain);
+                let smart = if smart_ok { "   g Smartgain" } else { "" };
                 let hints = format!(
-                    "arrows move   [ ] {{ }} adjust   0-9 type   m mute   s solo   P 48V{tab}"
+                    "arrows move   [ ] {{ }} adjust   0-9 type   m mute   s solo   P 48V{smart}{tab}"
                 );
                 if self.is_ready() {
                     ui.label(weak(hints).size(12.0));
@@ -792,11 +978,20 @@ impl App {
             });
         });
         let muted = self.is_muted(channel);
+        let smartgain = Self::inputs_of(channel)
+            .iter()
+            .any(|i| self.in_smartgain(*i));
         changed |= Fader {
             label: &name,
             range: lo..=hi,
             step,
-            color: if muted { RED } else { BLUE },
+            color: if smartgain {
+                AMBER
+            } else if muted {
+                RED
+            } else {
+                BLUE
+            },
             centered: false,
             height: None,
         }
@@ -811,10 +1006,7 @@ impl App {
             self.show_meters(ui, spec, channel);
         }
 
-        let inputs = match channel {
-            Channel::Pair(p) => vec![p * 2, p * 2 + 1],
-            _ => Self::mixer_channels(spec, channel),
-        };
+        let inputs = Self::inputs_of(channel);
         ui.horizontal(|ui| {
             let count = inputs.len() as f32 + 1.0;
             let width = (ui.available_width() - 8.0 * (count - 1.0)) / count;

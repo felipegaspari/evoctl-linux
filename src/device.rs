@@ -25,6 +25,8 @@ pub struct DeviceSpec {
     pub has_loopback: bool,
     /// Peak meters (MU60 memory). Not tested on EVO 4.
     pub has_meters: bool,
+    /// Smartgain (EU58 CS=4, 5). Not tested on EVO 4.
+    pub has_smartgain: bool,
 }
 
 pub static EVO4: DeviceSpec = DeviceSpec {
@@ -41,6 +43,7 @@ pub static EVO4: DeviceSpec = DeviceSpec {
     has_monitor: true,
     has_loopback: false,
     has_meters: false,
+    has_smartgain: false,
 };
 
 pub static EVO8: DeviceSpec = DeviceSpec {
@@ -50,13 +53,15 @@ pub static EVO8: DeviceSpec = DeviceSpec {
     dev_path: "/dev/evo8",
     num_inputs: 4,
     num_output_pairs: 2,
-    gain_min: 0.0,
-    gain_max: 58.0,
+    // Audient's app shows 0 to 58.
+    gain_min: -8.0,
+    gain_max: 50.0,
     mixer_inputs: 10,
     mixer_outputs: 4,
     has_monitor: false,
     has_loopback: true,
     has_meters: true,
+    has_smartgain: true,
 };
 
 pub static DEVICES: [&DeviceSpec; 2] = [&EVO4, &EVO8];

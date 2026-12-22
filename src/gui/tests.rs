@@ -418,6 +418,47 @@ fn unplugging_shows_the_problem_and_recovers() {
 }
 
 #[test]
+fn smartgain_from_the_header() {
+    let mut b = Bench::new(&EVO8);
+    b.click("Smartgain"); // input 1 is selected
+    b.click("Smartgain input 2");
+    b.click("Start");
+    b.until_device(|s| s.smartgain.as_ref().unwrap().phase == Phase::Listening);
+    b.until(|b| {
+        b.app()
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.0.starts_with("Smartgain done"))
+    });
+    let s = b.device();
+    assert_eq!(
+        (s.inputs[0].gain, s.inputs[1].gain, s.inputs[2].gain),
+        (24.0, 24.0, 20.0)
+    );
+}
+
+#[test]
+fn smartgain_failure_waits_for_ok() {
+    let mut b = Bench::new(&EVO8);
+    b.text("lllg"); // input 4: silent in the demo
+    b.until(|b| b.app().smartgain_phase() == Phase::Failed);
+    b.ui.run_steps(2);
+    b.click("OK");
+    b.until_device(|s| s.smartgain.as_ref().unwrap().phase == Phase::Idle);
+    assert_eq!(b.device().inputs[3].gain, -8.0);
+}
+
+#[test]
+fn sample_rate() {
+    let mut b = Bench::new(&EVO4);
+    b.until(|b| b.app().rate.is_some());
+    b.ui.run_steps(2);
+    b.click("Rate");
+    b.click("96 kHz");
+    b.until(|b| b.app().rate.unwrap().running == Some(96000));
+}
+
+#[test]
 fn everything_fits_in_the_default_window() {
     for spec in [&EVO4, &EVO8] {
         for mixer in [None, Some(Mixer::new(spec))] {

@@ -10,11 +10,12 @@ use serde_json::Value;
 
 use crate::backend::{Backend, describe};
 use crate::config::{Channel, Mixer, Strip, status_json};
-use crate::controller::{Controller, Status, db_to_usb};
+use crate::controller::{Controller, Phase, Status, db_to_usb};
 use crate::device::{DEVICES, DeviceSpec, EVO8, MIX_MAX, MIX_MIN, Target};
 use crate::device::{VOL_MAX, VOL_MIN};
 use crate::device::{computer_key, pair_label, source_key};
 use crate::diag;
+use crate::rate::{self, RATES};
 
 /// Global options, needed before the device-specific parser can be built.
 #[derive(Debug, Default, PartialEq)]
@@ -114,8 +115,28 @@ fn mixer_command(spec: &DeviceSpec) -> Command {
         .subcommands((spec.num_output_pairs > 1).then_some(follow))
 }
 
+fn smartgain_command(spec: &DeviceSpec) -> Command {
+    let inputs: Vec<_> = (0..spec.num_inputs).map(|i| spec.input_key(i)).collect();
+    Command::new("smartgain")
+        .about("Set input gain automatically: play the loudest part until it is done.")
+        .arg_required_else_help(true)
+        .arg(
+            Arg::new("inputs")
+                .num_args(1..)
+                .value_parser(PossibleValuesParser::new(inputs))
+                .help("Inputs to set. A linked input brings its partner."),
+        )
+        .arg(
+            Arg::new("cancel")
+                .long("cancel")
+                .action(ArgAction::SetTrue)
+                .conflicts_with("inputs")
+                .help("Stop Smartgain, or clear a failure. The gain stays as it is."),
+        )
+}
+
 pub fn command(spec: &DeviceSpec) -> Command {
-    let mut parameters = vec!["volume", "gain", "mute", "phantom", "link"];
+    let mut parameters = vec!["volume", "gain", "mute", "phantom", "link", "rate"];
     if spec.has_monitor {
         parameters.push("monitor");
     }
@@ -173,7 +194,9 @@ pub fn command(spec: &DeviceSpec) -> Command {
                     Arg::new("value")
                         .required(true)
                         .allow_negative_numbers(true)
-                        .help(format!("dB, %, or 0/1.{sources}")),
+                        .help(format!(
+                            "dB, %, or 0/1.{sources} rate: 44100, 48000, 88200, 96000 or auto."
+                        )),
                 )
                 .arg(target_arg(spec)),
         )
@@ -197,6 +220,7 @@ pub fn command(spec: &DeviceSpec) -> Command {
                 .arg(path()),
         )
         .subcommand(mixer_command(spec))
+        .subcommands(spec.has_smartgain.then(|| smartgain_command(spec)))
         .subcommand(Command::new("diag").about("Print system and device info for bug reports."))
 }
 
@@ -255,6 +279,8 @@ enum Param {
     Link(usize),
     Monitor,
     Loopback,
+    /// Through PipeWire. Value 0 = automatic.
+    Rate,
 }
 
 enum Action {
@@ -262,7 +288,11 @@ enum Action {
     Set(Param, f64),
     Mixer(Edit),
     Follow(bool),
-    Status { json: bool },
+    /// Empty: cancel.
+    Smartgain(Vec<usize>),
+    Status {
+        json: bool,
+    },
     Save(Option<PathBuf>),
     Load(Option<PathBuf>),
     Diag,
@@ -295,6 +325,7 @@ impl Param {
             "phantom" => Self::Phantom(input.ok_or_else(missing)?),
             "link" => Self::Link(input.ok_or_else(missing)? / 2),
             "loopback" => Self::Loopback,
+            "rate" => Self::Rate,
             _ => Self::Monitor,
         })
     }
@@ -320,6 +351,14 @@ impl Param {
                     .map(|i| i as f64)
                     .ok_or(format!("Loopback must be one of {}.", keys.join(", ")))
             }
+            Self::Rate => match text {
+                "auto" | "0" => Ok(0.0),
+                _ => {
+                    let rate = text.parse::<u32>().ok().filter(|r| RATES.contains(r));
+                    let msg = "Rate must be 44100, 48000, 88200, 96000 or auto.";
+                    rate.map(f64::from).ok_or(msg.into())
+                }
+            },
             Self::Monitor => {
                 let value = text.parse::<i32>().ok().filter(|v| (0..=100).contains(v));
                 value
@@ -345,6 +384,11 @@ impl Action {
             },
             "save" => Self::Save(path()),
             "load" => Self::Load(path()),
+            "smartgain" => {
+                let keys = args.get_many::<String>("inputs").into_iter().flatten();
+                let find = |k: &String| (0..spec.num_inputs).find(|i| spec.input_key(*i) == *k);
+                Self::Smartgain(keys.filter_map(find).collect())
+            }
             "mixer" => match args.subcommand().unwrap() {
                 ("follow", args) => Self::Follow(args.get_one::<String>("value").unwrap() == "1"),
                 (key, args) => Self::Mixer(Edit::parse(spec, key, args)?),
@@ -357,9 +401,14 @@ impl Action {
         let spec = evo.spec;
         let store = &backend.store;
         match self {
-            Self::Get(param) => get(param, evo, out),
+            Self::Smartgain(inputs) if inputs.is_empty() => {
+                evo.stop_smartgain()?;
+                writeln!(out, "[SET] Smartgain: stopped")
+            }
+            Self::Smartgain(inputs) => smartgain(evo, &inputs, out),
+            Self::Get(param) => get(param, evo, backend, out),
             Self::Set(param, value) => {
-                set(&param, value, evo, out)?;
+                set(&param, value, evo, backend, out)?;
                 // Unknown mixer levels stay as they are.
                 if let Param::Link(pair) = param
                     && let Some(old) = store.load_mixer(spec)?
@@ -394,6 +443,43 @@ impl Action {
                 writeln!(out, "[SET] Mixer follow: {}", on_off(on))
             }
             Self::Diag => unreachable!("handled before opening the device"),
+        }
+    }
+}
+
+/// Waits until the device is done, up to a minute.
+fn smartgain(evo: &mut Controller, inputs: &[usize], out: &mut dyn Write) -> io::Result<()> {
+    evo.start_smartgain(inputs)?;
+    writeln!(out, "Smartgain listening: play or sing the loudest part.")?;
+    out.flush()?;
+    let start = std::time::Instant::now();
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let sg = evo.smartgain()?;
+        match sg.phase {
+            Phase::Done => {
+                for i in (0..sg.inputs.len()).filter(|i| sg.inputs[*i]) {
+                    let db = evo.gain(i)?;
+                    writeln!(
+                        out,
+                        "[SET] Smartgain {}: {db:+.0} dB",
+                        evo.spec.input_key(i)
+                    )?;
+                }
+                return Ok(());
+            }
+            Phase::Failed => {
+                evo.stop_smartgain()?;
+                return Err(io::Error::other(
+                    "Smartgain failed: not enough signal. Check the cable, and 48V for condenser mics.",
+                ));
+            }
+            Phase::Idle => return Err(io::Error::other("Smartgain was stopped.")),
+            Phase::Choosing | Phase::Listening if start.elapsed().as_secs() >= 60 => {
+                evo.stop_smartgain()?;
+                return Err(io::Error::other("Smartgain did not finish in a minute."));
+            }
+            Phase::Choosing | Phase::Listening => {}
         }
     }
 }
@@ -506,9 +592,22 @@ fn on_off(on: bool) -> &'static str {
     if on { "on" } else { "off" }
 }
 
-fn get(param: Param, evo: &mut Controller, out: &mut dyn Write) -> io::Result<()> {
+fn get(
+    param: Param,
+    evo: &mut Controller,
+    backend: &Backend,
+    out: &mut dyn Write,
+) -> io::Result<()> {
     let spec = evo.spec;
     match param {
+        Param::Rate => {
+            let rate = backend.clock.get(spec)?;
+            let running = rate.running.map_or("no audio playing".into(), |r| {
+                format!("running at {}", rate::label(r))
+            });
+            let forced = rate.forced.map_or("auto".into(), rate::label);
+            writeln!(out, "[GET] Rate: {forced} ({running})")
+        }
         Param::Volume(pair) => {
             let pair = pair.unwrap_or(0);
             let db = evo.volume(pair)?;
@@ -554,11 +653,23 @@ fn link_name(pair: usize) -> String {
     format!("input{}+{}", pair * 2 + 1, pair * 2 + 2)
 }
 
-fn set(param: &Param, value: f64, evo: &mut Controller, out: &mut dyn Write) -> io::Result<()> {
+fn set(
+    param: &Param,
+    value: f64,
+    evo: &mut Controller,
+    backend: &Backend,
+    out: &mut dyn Write,
+) -> io::Result<()> {
     let spec = evo.spec;
     let raw = db_to_usb(value);
     let on = value == 1.0;
     match *param {
+        Param::Rate => {
+            let rate = Some(value as u32).filter(|r| *r > 0);
+            backend.clock.set(rate)?;
+            let text = rate.map_or("auto".into(), rate::label);
+            writeln!(out, "[SET] Rate: {text}, applied when audio starts")
+        }
         Param::Volume(pair) => {
             let pairs = pair.map_or(0..spec.num_output_pairs, |p| p..p + 1);
             for p in pairs {
@@ -623,6 +734,9 @@ fn write_status(status: &Status, spec: &DeviceSpec, out: &mut dyn Write) -> io::
     }
     if let Some(i) = status.loopback {
         writeln!(out, "\nLoopback: {}", spec.loopback_keys()[i])?;
+    }
+    if let Some(sg) = status.smartgain.as_ref().filter(|s| s.phase != Phase::Idle) {
+        writeln!(out, "\nSmartgain: {}", sg.phase.name())?;
     }
     Ok(())
 }

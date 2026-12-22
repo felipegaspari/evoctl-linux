@@ -13,11 +13,13 @@ use crate::backend::{Backend, Problem, describe};
 use crate::config::Mixer;
 use crate::controller::{Controller, PEAK_MIN, Status};
 use crate::device::{DeviceSpec, Target};
+use crate::rate::Rate;
 
 const POLL: Duration = Duration::from_millis(150);
 /// Peaks are held by the device between readings, so none is missed.
 const METER_POLL: Duration = Duration::from_millis(33);
 const RETRY: Duration = Duration::from_millis(1000);
+const RATE_POLL: Duration = Duration::from_millis(1000);
 const SAVE_DELAY: Duration = Duration::from_millis(300);
 
 type Spec = &'static DeviceSpec;
@@ -39,6 +41,12 @@ pub enum Cmd {
     Save(PathBuf),
     Load(PathBuf),
     Select(Spec),
+    /// Inputs to set.
+    Smartgain(Vec<usize>),
+    /// Cancels Smartgain or clears a failure.
+    StopSmartgain,
+    /// `None`: PipeWire picks it.
+    Rate(Option<u32>),
 }
 
 impl Cmd {
@@ -46,6 +54,7 @@ impl Cmd {
     fn replaced_by(&self, later: &Cmd) -> bool {
         match (self, later) {
             (Cmd::Monitor(_), Cmd::Monitor(_))
+            | (Cmd::Rate(_), Cmd::Rate(_))
             | (Cmd::Loopback(_), Cmd::Loopback(_))
             | (Cmd::Mixer(_), Cmd::Mixer(_)) => true,
             (Cmd::Volume(a, _), Cmd::Volume(b, _)) | (Cmd::Gain(a, _), Cmd::Gain(b, _)) => a == b,
@@ -59,7 +68,13 @@ impl Cmd {
     fn is_barrier(&self) -> bool {
         matches!(
             self,
-            Cmd::Save(_) | Cmd::Load(_) | Cmd::Select(_) | Cmd::Link(..) | Cmd::WholeMixer(_)
+            Cmd::Save(_)
+                | Cmd::Load(_)
+                | Cmd::Select(_)
+                | Cmd::Link(..)
+                | Cmd::WholeMixer(_)
+                | Cmd::Smartgain(_)
+                | Cmd::StopSmartgain
         )
     }
 }
@@ -91,6 +106,8 @@ pub enum Event {
     Mixer(Option<Mixer>),
     /// The device does not report peaks.
     NoMeters,
+    /// `None`: PipeWire is not available.
+    Rate(Option<Rate>),
     Message {
         text: String,
         error: bool,
@@ -134,6 +151,7 @@ impl Worker {
             link: None,
             problem: None,
             seq: 0,
+            rate: None,
         };
         Self {
             tx: Some(tx),
@@ -200,6 +218,8 @@ struct State {
     link: Option<Link>,
     problem: Option<Problem>,
     seq: u64,
+    /// Last rate sent and when it was read.
+    rate: Option<(Instant, Option<Rate>)>,
 }
 
 fn is_gone(e: &io::Error) -> bool {
@@ -257,6 +277,18 @@ impl State {
         }
         self.sync_mixer_file();
         self.read_status();
+        if self.rate.is_none_or(|(at, _)| at.elapsed() >= RATE_POLL) {
+            self.read_rate();
+        }
+    }
+
+    fn read_rate(&mut self) {
+        let Some(link) = &self.link else { return };
+        let rate = self.backend.clock.get(link.evo.spec).ok();
+        if self.rate.is_none_or(|(_, old)| old != rate) {
+            (self.emit)(Event::Rate(rate));
+        }
+        self.rate = Some((Instant::now(), rate));
     }
 
     fn connect(&mut self) {
@@ -406,6 +438,12 @@ impl State {
                 return;
             }
             Cmd::Save(_) | Cmd::Load(_) => self.flush(),
+            Cmd::Rate(rate) => {
+                if let Err(e) = self.backend.clock.set(rate) {
+                    self.message(format!("Cannot change the sample rate: {e}"), true);
+                }
+                return self.read_rate();
+            }
             _ => {}
         }
         let Some(link) = &mut self.link else { return };
@@ -431,7 +469,14 @@ impl State {
             }
             Cmd::Save(path) => self.backend.store.save(evo, path),
             Cmd::Load(path) => self.backend.store.load(evo, path),
-            Cmd::Monitor(_) | Cmd::Loopback(_) | Cmd::Select(_) => Ok(()),
+            Cmd::Smartgain(inputs) if evo.spec.has_smartgain => evo.start_smartgain(inputs),
+            Cmd::StopSmartgain if evo.spec.has_smartgain => evo.stop_smartgain(),
+            Cmd::Monitor(_)
+            | Cmd::Loopback(_)
+            | Cmd::Select(_)
+            | Cmd::Rate(_)
+            | Cmd::Smartgain(_)
+            | Cmd::StopSmartgain => Ok(()),
         };
         self.report(&cmd, result);
     }
@@ -539,6 +584,39 @@ mod tests {
         let gain = (12i16 * 256).to_le_bytes().to_vec();
         mem.0.lock().unwrap().regs.insert((0x0203, FU_INPUT), gain);
         assert_eq!(status_at(&worker, 1).inputs[2].gain, 12.0);
+    }
+
+    #[test]
+    fn smartgain_reports_each_phase() {
+        use crate::controller::Phase;
+        let (mut worker, _, _, _dir) = setup();
+        status_at(&worker, 0);
+        worker.send(Cmd::Smartgain(vec![0]));
+        let phase = |p| {
+            until(&worker, |e| match e {
+                Event::Status { status, .. } if status.smartgain.as_ref()?.phase == p => {
+                    Some(status)
+                }
+                _ => None,
+            })
+        };
+        assert!(phase(Phase::Listening).smartgain.unwrap().inputs[0]);
+        assert_eq!(phase(Phase::Done).inputs[0].gain, 24.0);
+        phase(Phase::Idle);
+    }
+
+    #[test]
+    fn changes_the_sample_rate() {
+        let (mut worker, _, _, _dir) = setup();
+        let rate = |worker: &Worker| {
+            until(worker, |e| match e {
+                Event::Rate(r) => Some(r.unwrap()),
+                _ => None,
+            })
+        };
+        assert_eq!(rate(&worker).forced, None);
+        worker.send(Cmd::Rate(Some(96000)));
+        assert_eq!(rate(&worker).running, Some(96000));
     }
 
     #[test]

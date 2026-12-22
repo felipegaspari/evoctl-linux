@@ -31,6 +31,39 @@ pub struct Status {
     pub links: Vec<bool>,
     /// Index in `DeviceSpec::loopback_keys`.
     pub loopback: Option<usize>,
+    pub smartgain: Option<Smartgain>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Phase {
+    #[default]
+    Idle,
+    /// Started on the device, waiting for inputs.
+    Choosing,
+    Listening,
+    /// Shown briefly, then back to idle.
+    Done,
+    /// Not enough signal. Stays until stopped.
+    Failed,
+}
+
+impl Phase {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Choosing => "choosing inputs on the device",
+            Self::Listening => "listening",
+            Self::Done => "done",
+            Self::Failed => "failed, not enough signal",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Smartgain {
+    pub phase: Phase,
+    /// Inputs being set.
+    pub inputs: Vec<bool>,
 }
 
 impl Status {
@@ -45,6 +78,11 @@ impl Status {
 /// Linked inputs stay silent, while reporting mute off, if a gain write follows
 /// an unmute too soon. Seen on EVO 8 up to 30 ms.
 const UNMUTE_TIME: Duration = Duration::from_millis(100);
+
+/// EU58 Smartgain state: 0 idle, 1 choosing, 2 start (becomes 3), 3 listening, 4 done, 5 failed.
+const SMARTGAIN: u16 = 0x0500;
+/// EU58 Smartgain input selection, CN = input.
+const SMARTGAIN_INPUT: u16 = 0x0400;
 
 /// UAC2 Q8.8.
 pub fn db_to_usb(db: f64) -> i16 {
@@ -177,6 +215,8 @@ impl Controller {
 
     pub fn status(&mut self) -> io::Result<Status> {
         let spec = self.spec;
+        // Before the gains, so they include what Smartgain set.
+        let smartgain = spec.has_smartgain.then(|| self.smartgain()).transpose()?;
         Ok(Status {
             monitor: spec.has_monitor.then(|| self.monitor()).transpose()?,
             outputs: (0..spec.num_output_pairs)
@@ -204,7 +244,61 @@ impl Controller {
             } else {
                 None
             },
+            smartgain,
         })
+    }
+
+    pub fn smartgain(&mut self) -> io::Result<Smartgain> {
+        assert!(self.spec.has_smartgain);
+        let data = self.io.get_cur(SMARTGAIN, EU_INPUT, 4)?;
+        let phase = match data.first() {
+            Some(1) => Phase::Choosing,
+            Some(2 | 3) => Phase::Listening,
+            Some(4) => Phase::Done,
+            Some(5) => Phase::Failed,
+            _ => Phase::Idle,
+        };
+        let inputs = (0..self.spec.num_inputs)
+            .map(|i| self.get_flag(SMARTGAIN_INPUT | i as u16, EU_INPUT))
+            .collect::<io::Result<_>>()?;
+        Ok(Smartgain { phase, inputs })
+    }
+
+    /// Starts listening on `inputs` and their linked partners.
+    pub fn start_smartgain(&mut self, inputs: &[usize]) -> io::Result<()> {
+        assert!(self.spec.has_smartgain);
+        if inputs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "no input chosen",
+            ));
+        }
+        let mut chosen = vec![false; self.spec.num_inputs];
+        for &i in inputs {
+            chosen[i] = true;
+            if self.link(i / 2)? {
+                chosen[i ^ 1] = true;
+            }
+        }
+        self.set_smartgain(1)?;
+        for (i, on) in chosen.into_iter().enumerate() {
+            self.set_flag(SMARTGAIN_INPUT | i as u16, EU_INPUT, on)?;
+        }
+        self.set_smartgain(2)
+    }
+
+    /// Cancels Smartgain, or clears a failure. The gain stays where it is.
+    pub fn stop_smartgain(&mut self) -> io::Result<()> {
+        assert!(self.spec.has_smartgain);
+        self.set_smartgain(0)?;
+        for i in 0..self.spec.num_inputs {
+            self.set_flag(SMARTGAIN_INPUT | i as u16, EU_INPUT, false)?;
+        }
+        Ok(())
+    }
+
+    fn set_smartgain(&mut self, state: u8) -> io::Result<()> {
+        self.io.set_cur(SMARTGAIN, EU_INPUT, &[state, 0, 0, 0])
     }
 
     /// Stereo link of inputs 1+2 (pair 0) or 3+4 (pair 1).
@@ -307,6 +401,49 @@ mod tests {
             0.0, -6.0, -96.0, quiet, quiet, quiet, quiet, quiet, quiet, -40.0,
         ];
         assert_eq!(rounded, expected);
+    }
+
+    #[test]
+    fn smartgain_sets_linked_inputs_and_finishes() {
+        let mem = MemTransport::demo(&EVO8);
+        let mut evo = Controller::new(&EVO8, Box::new(mem.clone()));
+        evo.set_link(0, true).unwrap();
+        evo.start_smartgain(&[1]).unwrap();
+        let sg = evo.smartgain().unwrap();
+        assert_eq!(sg.phase, Phase::Listening);
+        assert_eq!(sg.inputs, [true, true, false, false]);
+        let writes: Vec<_> = mem
+            .0
+            .lock()
+            .unwrap()
+            .sets
+            .iter()
+            .map(|s| (s.0, s.2[0]))
+            .collect();
+        assert_eq!(writes[1..3], [(SMARTGAIN, 1), (SMARTGAIN_INPUT, 1)]);
+        assert_eq!(*writes.last().unwrap(), (SMARTGAIN, 2));
+
+        let phases: Vec<_> = (0..40).map(|_| evo.smartgain().unwrap().phase).collect();
+        assert!(phases.contains(&Phase::Done));
+        assert_eq!(phases.last(), Some(&Phase::Idle));
+        assert_ne!(evo.gain(0).unwrap(), 20.0);
+    }
+
+    #[test]
+    fn smartgain_fails_without_signal_until_stopped() {
+        let mut evo = Controller::new(&EVO8, Box::new(MemTransport::demo(&EVO8)));
+        evo.start_smartgain(&[3]).unwrap(); // silent in the demo
+        let phases: Vec<_> = (0..40).map(|_| evo.smartgain().unwrap().phase).collect();
+        assert_eq!(phases.last(), Some(&Phase::Failed));
+        evo.stop_smartgain().unwrap();
+        assert_eq!(
+            evo.smartgain().unwrap(),
+            Smartgain {
+                phase: Phase::Idle,
+                inputs: vec![false; 4],
+            }
+        );
+        assert!(evo.start_smartgain(&[]).is_err());
     }
 
     #[test]

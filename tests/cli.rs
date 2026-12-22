@@ -100,6 +100,38 @@ fn set_then_get() {
 }
 
 #[test]
+fn smartgain_waits_for_the_device() {
+    let s = Session::new(&EVO8);
+    s.ok("set link 1 -t input1");
+    let out = s.ok("smartgain input2");
+    assert!(
+        out.ends_with("input1: +24 dB\n[SET] Smartgain input2: +24 dB"),
+        "{out}"
+    );
+
+    let (code, _) = s.run("smartgain input4"); // silent in the demo
+    assert_eq!(code, Some(1));
+    assert_eq!(s.status().inputs[3].gain, -8.0);
+    assert_eq!(s.ok("smartgain --cancel"), "[SET] Smartgain: stopped");
+
+    let evo4 = Session::new(&EVO4);
+    assert_eq!(evo4.run("smartgain input1").0, Some(2));
+}
+
+#[test]
+fn sample_rate() {
+    let s = Session::new(&EVO4);
+    s.ok("set rate 88200");
+    assert_eq!(
+        s.ok("get rate"),
+        "[GET] Rate: 88.2 kHz (running at 88.2 kHz)"
+    );
+    s.ok("set rate auto");
+    assert_eq!(s.ok("get rate"), "[GET] Rate: auto (running at 48 kHz)");
+    assert_eq!(s.run("set rate 22050").0, Some(2));
+}
+
+#[test]
 fn bad_usage_writes_nothing() {
     let s = Session::new(&EVO8);
     for line in [

@@ -3,6 +3,7 @@
 use eframe::egui::{Context, Event, FocusDirection, Key, ViewportCommand};
 
 use super::{App, Channel, Control, Spec, scale};
+use crate::controller::Phase;
 
 fn wrap(i: usize, delta: isize, len: usize) -> usize {
     (i as isize + delta).rem_euclid(len as isize) as usize
@@ -89,6 +90,9 @@ impl App {
             'm' if in_mix && self.sel.1 != Control::Gain => self.toggle_mix_mute(spec, channel),
             'm' => self.toggle_mute(channel),
             's' if in_mix && !self.mixer_guess => self.toggle_solo(spec, channel),
+            'g' if spec.has_smartgain && self.smartgain_phase() == Phase::Idle => {
+                self.start_smartgain(App::inputs_of(channel));
+            }
             'P' => match channel {
                 Channel::Input(i) => self.toggle_phantom(i),
                 Channel::Pair(_) => {

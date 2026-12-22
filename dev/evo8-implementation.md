@@ -24,7 +24,7 @@ routing. Read `DESIGN.md` first for the general architecture.
 | USB PID | 0x0006 | 0x0007 |
 | Mic/line inputs | 2 | 4 |
 | Stereo output pairs | 1 | 2 |
-| Gain range | -8 to +50 dB | 0 to +58 dB |
+| Gain range | -8 to +50 dB | -8 to +50 dB (Audient's app shows 0 to 58) |
 | Mute targets | 3 (in1, in2, output) | 6 (in1-4, output1, output2) |
 | USB playback channels | 4 | 6 |
 | USB capture channels | 4 | 6 |
@@ -99,8 +99,9 @@ together (ganged). Range: [-96.0, 0.0] dB.
 
 ### FU11 - Input Gain (wIndex=0x0B00)
 
-Four independent input channels (CN 1-4). Gain range: **0 to +58 dB** (vs -8 to
-+50 dB on EVO 4).
+Four independent input channels (CN 1-4). Register range: **-8 to +50 dB**, as on
+EVO 4. CONFIRMED: 55 reads back 50, -10 reads back -8. Audient's app adds 8 to show
+0 to 58 (preset `gain="-2048"` = -8 dB). Smartgain may leave 0.5 dB steps.
 
 | Target | CN | wValue |
 |---|---|---|
@@ -150,6 +151,32 @@ Payload: 4-byte little-endian boolean (0=unmuted, 1=muted). All 4 bytes must be 
 - Firmware bug: writing gain right after an unmute leaves both inputs silent, while
   mute reads 0. Stuck 14/14 times at 0 ms, 4/14 at 30 ms, 0/14 at 60 ms.
   `Controller::set_mute` waits 100 ms. To recover: mute, wait, unmute.
+
+**Smartgain** (CS=4, CS=5). CONFIRMED, from the computer and from the front panel.
+
+| CS | CN | Content |
+|---|---|---|
+| 4 | 0-3 | 1 = input chosen for Smartgain |
+| 5 | 0 | state: 0 idle, 1 choosing, 2 start, 3 listening, 4 done, 5 failed |
+
+- Start: write state 1, then CS=4 flags, then state 2. The device moves to 3.
+- Listening: the device moves FU11 gain itself, for up to ~20 s.
+- Done: state 4 for ~1.5 s, then 0. Flags are cleared.
+- Failed (not enough signal): state 5 until written 0. Flags are cleared, gain left at -8 dB.
+- Cancel: write state 0, then flags 0. The gain stays where it was.
+- Pressing the front panel button shows the same states, so `evoctl` follows it.
+- CS=5 CN=2-3 read `0xFFFFFFFF`, CN=1 reads 0. Not used.
+
+Do not scan unknown units: reading EU50 locked every transfer until re-plug.
+
+### Clock Source 41 (wIndex=0x2900) - sample rate
+
+UAC2 Clock Source, CS=1 (frequency), 4-byte LE Hz. The official app writes it
+(capture in `dev/evo4_app_windows/usbpcap/`). Rates: 44100, 48000, 88200, 96000.
+
+On Linux `snd-usb-audio` sets it when a stream opens, so `evoctl` asks PipeWire:
+`pw-metadata -n settings 0 clock.force-rate <Hz>` (0 = automatic). Checked in
+`/proc/asound/EVO8/pcm0p/sub0/hw_params` while playing: 96000, 44100, then 48000.
 
 ### EU51 - Loopback Source (wIndex=0x3300)
 
@@ -314,13 +341,14 @@ pub static EVO8: DeviceSpec = DeviceSpec {
     dev_path: "/dev/evo8",
     num_inputs: 4,
     num_output_pairs: 2,
-    gain_min: 0.0,
-    gain_max: 58.0,
+    gain_min: -8.0,
+    gain_max: 50.0,
     mixer_inputs: 10,
     mixer_outputs: 4,
     has_monitor: false,
     has_loopback: true,
     has_meters: true,
+    has_smartgain: true,
 };
 ```
 
@@ -332,7 +360,10 @@ pub static EVO8: DeviceSpec = DeviceSpec {
 |---------|--------|--------|--------|---------|-------|
 | Output 1+2 volume | FU10 | CS=2, CN=1-2 | 0x0A00 | 2B signed Q8.8 | R/W |
 | Output 3+4 volume | FU10 | CS=2, CN=3-4 | 0x0A00 | 2B signed Q8.8 | R/W |
-| Input gain (1-4) | FU11 | CS=2, CN=1-4 | 0x0B00 | 2B signed Q8.8, 0-58 dB | R/W |
+| Input gain (1-4) | FU11 | CS=2, CN=1-4 | 0x0B00 | 2B signed Q8.8, -8 to 50 dB | R/W |
+| Smartgain inputs | EU58 | CS=4, CN=0-3 | 0x3A00 | 4B LE bool | R/W |
+| Smartgain state | EU58 | CS=5, CN=0 | 0x3A00 | 4B LE, 0-5 | R/W |
+| Sample rate | Clock 41 | CS=1, CN=0 | 0x2900 | 4B LE Hz | set by PipeWire |
 | Monitor mix | EU56 | - | 0x3800 | - | Not present (use MU60) |
 | Phantom (input 1-4) | EU58 | CS=0, CN=0-3 | 0x3A00 | 4B LE bool | R/W |
 | Input mute (1-4) | EU58 | CS=2, CN=0-3 | 0x3A00 | 4B LE bool | R/W |

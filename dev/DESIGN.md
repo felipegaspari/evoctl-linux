@@ -185,8 +185,8 @@ Extension Unit 58 handles phantom power, input mute and stereo link.
 **Phantom power:** Relay click audible on toggle. Readback via GET_CUR confirmed.
 
 **CS=5 (unconfirmed):** SET/GET roundtrip works. Default is CN=0=0, CN=1=0xFFFF.
-May control input impedance/gain staging for XLR/TRS combo jacks, but no audible
-or visible effect confirmed. Not implemented.
+Validation note: on EVO 8, CS=5 CN=0 is the Smartgain state and CS=4 the chosen
+inputs (see `evo8-implementation.md`). Probably the same here; not tested on EVO 4.
 
 **CS=7 (read-only):** Value 0x03 for CN=0,1. Does not change when CS=5 is toggled.
 Likely a static capability bitfield.
@@ -286,7 +286,7 @@ R_dB = volume_dB + 20*log10(R_linear)
 | Output Mute | EU59 | CS=1, CN=0 | 0x3B00 | 4B LE boolean | R/W |
 | Stereo Link | EU58 | CS=3, CN=0-1 | 0x3A00 | 4B LE boolean | W, read not tested |
 | Mixer Matrix | MU60 | CS=1, CN=0-11 | 0x3C00 | 2B signed (1/256 dB) | W only |
-| Input Mode? | EU58 | CS=5, CN=0-1 | 0x3A00 | 4B LE | UNCONFIRMED |
+| Smartgain? | EU58 | CS=4-5 | 0x3A00 | 4B LE | EVO 8 only confirmed |
 | Volume alias | EU59 | CS=0, CN=0-1 | 0x3B00 | 4B (=FU10 mirror) | read-only |
 
 ## Module Safety

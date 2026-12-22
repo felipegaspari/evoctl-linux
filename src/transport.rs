@@ -103,9 +103,53 @@ pub struct Memory {
     pub fail: Option<i32>,
     /// Raw peak of each mixer input. Empty: meters are rejected.
     pub peaks: Vec<u16>,
+    /// State reads left before Smartgain moves on.
+    smartgain_reads: u32,
 }
 
+const SMARTGAIN: (u16, u16) = (0x0500, EU_INPUT);
+
 impl Memory {
+    /// Smartgain listens, then sets 24 dB on inputs with signal, or fails.
+    fn smartgain_step(&mut self) {
+        let state = self.regs.get(&SMARTGAIN).map_or(0, |d| d[0]);
+        if !matches!(state, 3 | 4) {
+            return;
+        }
+        self.smartgain_reads = self.smartgain_reads.saturating_sub(1);
+        if self.smartgain_reads > 0 {
+            return;
+        }
+        let chosen: Vec<u16> = (0..4)
+            .filter(|i| {
+                self.regs
+                    .get(&(0x0400 | i, EU_INPUT))
+                    .is_some_and(|d| d[0] == 1)
+            })
+            .collect();
+        let heard = chosen
+            .iter()
+            .all(|&i| self.peaks.get(usize::from(i)) != Some(&0));
+        let next = if state == 3 && heard {
+            for &i in &chosen {
+                self.write(0x0201 + i, FU_INPUT, &(24i16 * 256).to_le_bytes());
+            }
+            self.smartgain_reads = 5;
+            4
+        } else {
+            if state == 3 {
+                for &i in &chosen {
+                    self.write(0x0201 + i, FU_INPUT, &(-8i16 * 256).to_le_bytes());
+                }
+            }
+            for i in chosen {
+                self.regs.insert((0x0400 | i, EU_INPUT), vec![0; 4]);
+            }
+            if state == 3 { 5 } else { 0 }
+        };
+        self.regs.insert(SMARTGAIN, vec![next, 0, 0, 0]);
+    }
+
     /// Stores a value and what the device derives from it.
     fn write(&mut self, value: u16, index: u16, data: &[u8]) {
         self.regs.insert((value, index), data.to_vec());
@@ -131,6 +175,10 @@ impl Memory {
             }
             (EU_LOOPBACK, 6) => {
                 self.regs.insert((value ^ 1, index), vec![data[0] ^ 1]);
+            }
+            (EU_INPUT, 5) if data[0] == 2 => {
+                self.regs.insert(SMARTGAIN, vec![3, 0, 0, 0]);
+                self.smartgain_reads = 20;
             }
             _ => {}
         }
@@ -171,9 +219,12 @@ impl MemTransport {
 
 impl Transport for MemTransport {
     fn get_cur(&mut self, value: u16, index: u16, len: usize) -> io::Result<Vec<u8>> {
-        let m = self.0.lock().unwrap();
+        let mut m = self.0.lock().unwrap();
         if let Some(errno) = m.fail {
             return Err(io::Error::from_raw_os_error(errno));
+        }
+        if (value, index) == SMARTGAIN {
+            m.smartgain_step();
         }
         if index == MU_MIXER {
             return Err(io::Error::from_raw_os_error(libc::EPIPE)); // write-only, like the device

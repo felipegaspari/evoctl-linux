@@ -4,6 +4,7 @@ use std::io;
 
 use crate::config::Store;
 use crate::device::{self, DEVICES, DeviceSpec};
+use crate::rate::Clock;
 use crate::transport::{KmodTransport, MemTransport, Transport};
 
 type Spec = &'static DeviceSpec;
@@ -14,6 +15,7 @@ pub struct Backend {
     pub store: Store,
     pub detect: Detect,
     pub open: Open,
+    pub clock: Clock,
 }
 
 impl Backend {
@@ -22,6 +24,7 @@ impl Backend {
             store: Store::user()?,
             detect: Box::new(device::detect),
             open: Box::new(|spec| Ok(Box::new(KmodTransport::open(spec)?))),
+            clock: Clock::PipeWire,
         })
     }
 
@@ -31,6 +34,7 @@ impl Backend {
             store,
             detect: Box::new(move || vec![spec]),
             open: Box::new(move |_| Ok(Box::new(mem.clone()))),
+            clock: Clock::memory(),
         }
     }
 

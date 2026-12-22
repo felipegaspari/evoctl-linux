@@ -16,6 +16,8 @@ Audient's own software is Windows/macOS only. `evoctl` changes the same settings
 ## Features
 
 - **Inputs**: gain, 48V phantom power, mute, stereo link.
+- **Smartgain** (EVO 8): the device sets input gain while you play, as with its own button.
+- **Sample rate**: 44.1, 48, 88.2 or 96 kHz, through PipeWire.
 - **Mixer**: level, pan, mute and solo per channel. EVO 8 has a separate mix for each output.
 - **Outputs**: volume and mute.
 - **Meters** (EVO 8): level of each input and of the computer, with a red light that stays on after clipping.
@@ -35,10 +37,12 @@ Audient's own software is Windows/macOS only. `evoctl` changes the same settings
 | Loopback source | - | tested |
 | Meters | off, not tested | tested; clip light only in simulation |
 | Monitor mix | not tested yet with this version | - |
+| Smartgain | off, not tested | tested |
+| Sample rate | through PipeWire | tested at 44.1, 48, 96 kHz |
 
 The EVO 4 protocol was tested with the [Python project](#credits) this one is based on.
 
-Not included: Smartgain, sample rate selection.
+EVO 8 gain: -8 to 50 dB, as the device reports it. Audient's app shows the same range as 0 to 58.
 
 Own an EVO 4? Reports are welcome in the [issues](https://github.com/felipegaspari/evoctl-linux/issues). For EVO 8, see the [testing guide](dev/EVO8-TESTING.md).
 
@@ -98,7 +102,7 @@ sudo ./kmod/uninstall.sh
 Presets stay in `~/.config/audient-evo-py/`.
 
 <details>
-<summary>Advanced: SSH access, EVO 8 channels in PipeWire, 96 kHz</summary>
+<summary>Advanced: SSH access, EVO 8 channels in PipeWire</summary>
 
 **SSH or headless use.** Only the user logged in at the machine can open `/dev/evo*`. To allow a group, create `/etc/udev/rules.d/71-evo-group.rules`:
 
@@ -108,7 +112,7 @@ SUBSYSTEM=="misc", KERNEL=="evo[48]", GROUP="audio", MODE="0660"
 
 **EVO 8 channels.** PipeWire sees one 6-channel device. A [reference config](dev/wireplumber/README.md) splits it into stereo outputs and inputs. EVO 4 needs nothing with `alsa-ucm-conf` 1.2.16 or newer.
 
-**96 kHz.** PipeWire uses 48 kHz by default. See [changing the allowed sample rates](https://wiki.archlinux.org/title/PipeWire#Changing_the_allowed_sample_rate(s)) in the Arch wiki.
+**Sample rate for good.** The **Rate** setting lasts until PipeWire restarts. To keep one, see [changing the allowed sample rates](https://wiki.archlinux.org/title/PipeWire#Changing_the_allowed_sample_rate(s)) in the Arch wiki.
 
 </details>
 
@@ -132,6 +136,8 @@ Each channel has two parts:
 - **Link**: inputs 1+2 or 3+4 become one stereo channel.
 - **Meters**: peak level from -60 to 0 dBFS. On inputs, what is recorded. Click one to clear its red light.
 - **Loopback records**: what apps get on capture channels 5|6.
+- **Smartgain** (EVO 8): choose inputs, press **Start**, play the loudest part. Their gain faders turn amber until it is done. Pressing the button on the device works too.
+- **Rate**: `Auto` lets apps choose. A fixed rate applies when audio starts and lasts until PipeWire restarts.
 
 ### Two mixes on EVO 8
 
@@ -154,6 +160,7 @@ On EVO 4 the mix is only heard in the loopback recording. Use **Monitor mix** fo
 | `m` | mute: input on Gain, mix on Pan and fader |
 | `s` | solo |
 | `P` | 48V |
+| `g` | Smartgain on the selected input (EVO 8) |
 | `Tab` | other mix (EVO 8) |
 | `Ctrl+S` / `Ctrl+O` | save / load preset |
 | `q` | quit |
@@ -171,6 +178,11 @@ evoctl set phantom 1 -t input1     # 48V
 evoctl set link 1 -t input1        # inputs 1+2
 evoctl set loopback mix1_2         # EVO 8
 evoctl set monitor 50              # EVO 4: 0 = inputs, 100 = computer
+evoctl set rate 96000              # or 44100, 48000, 88200, auto
+evoctl get rate
+
+evoctl smartgain input1 input2     # EVO 8: waits, then prints the new gains
+evoctl smartgain --cancel
 
 evoctl save                        # default preset, or give a path
 evoctl load
