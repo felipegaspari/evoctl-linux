@@ -295,3 +295,12 @@ fn old_files_still_work() {
     let saved = std::fs::read_to_string(s.backend.store.mixer_file(&EVO8)).unwrap();
     assert!(!saved.contains("-0.0"));
 }
+
+#[test]
+fn quantum() {
+    let s = Session::new(&EVO8);
+    assert!(s.ok("set quantum 256").contains("256"));
+    assert!(s.ok("get quantum").contains("256"));
+    assert!(s.ok("set quantum auto").contains("auto"));
+    assert!(s.ok("get quantum").contains("auto"));
+}

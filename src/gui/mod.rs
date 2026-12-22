@@ -11,10 +11,10 @@ use eframe::egui::{
 };
 
 use crate::backend::{Backend, Problem};
-use crate::config::{Mixer, Store, Strip};
+use crate::config::{Mixer, Store, Strip, autostart_enabled, set_autostart};
 use crate::controller::{Phase, Smartgain, Status};
 use crate::device::{DeviceSpec, MIX_MAX, MIX_MIN, Target, VOL_MAX, VOL_MIN, pair_label};
-use crate::rate::{self, RATES, Rate};
+use crate::rate::{self, QUANTUMS, RATES, Rate};
 use crate::worker::{Cmd, Event, Worker};
 use widgets::{AMBER, BG, BLUE, CYAN, Fader, GREEN, LINE, Meter, RED, TEXT, Unit, WEAK, weak};
 
@@ -80,6 +80,8 @@ pub struct App {
     pick: Option<Vec<bool>>,
     /// `None`: PipeWire is not available.
     rate: Option<Rate>,
+    /// True once the default preset has been checked on startup.
+    loaded_startup: bool,
 }
 
 impl Channel {
@@ -161,6 +163,7 @@ impl App {
             toast: None,
             pick: None,
             rate: None,
+            loaded_startup: false,
         }
     }
 
@@ -195,6 +198,13 @@ impl App {
                     self.sel = (Channel::Input(0), Control::Gain);
                     self.dial.clear();
                     self.pick = None;
+                    if !self.loaded_startup {
+                        self.loaded_startup = true;
+                        let default = self.store.default_preset(spec);
+                        if default.exists() {
+                            self.send(Cmd::Load(default));
+                        }
+                    }
                 }
                 Event::Disconnected(problem) => {
                     self.link = Link::Down(problem);
@@ -708,11 +718,38 @@ impl App {
 
     fn rate_picker(&mut self, ui: &mut Ui) {
         let Some(rate) = self.rate else {
-            let text = weak("Rate: no PipeWire");
-            ui.label(text)
-                .on_hover_text("The sample rate is set through PipeWire.");
             return;
         };
+        let q_text = match rate.quantum {
+            Some(q) => q.to_string(),
+            None => "Auto".into(),
+        };
+        let mut q_choice = None;
+        let q_combo = ComboBox::from_label("Quantum")
+            .selected_text(q_text)
+            .width(64.0)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(rate.quantum.is_none(), "Auto")
+                    .clicked()
+                {
+                    q_choice = Some(None);
+                }
+                for q in QUANTUMS {
+                    let on = rate.quantum == Some(q);
+                    if ui.selectable_label(on, q.to_string()).clicked() {
+                        q_choice = Some(Some(q));
+                    }
+                }
+            });
+        q_combo.response.on_hover_text(
+            "PipeWire buffer size in samples. Lower = less latency. Auto: apps choose.",
+        );
+        if let Some(q) = q_choice {
+            self.rate = Some(Rate { quantum: q, ..rate });
+            self.send(Cmd::Quantum(q));
+        }
+
         let text = match rate {
             Rate {
                 forced: Some(r), ..
@@ -1343,6 +1380,21 @@ impl App {
                             *cursor = step(Some(*cursor)).unwrap_or(0).min(presets.len() - 1);
                             if let Some(i) = preset_list(ui, &presets, Some(*cursor)) {
                                 *cursor = i;
+                            }
+                        }
+                        if !self.demo {
+                            ui.add_space(4.0);
+                            let mut on = autostart_enabled();
+                            let cb = ui
+                                .add(egui::Checkbox::new(&mut on, "Load default preset on login"))
+                                .on_hover_text(
+                                    "Runs `evoctl load` automatically when your session starts.",
+                                );
+                            if cb.changed()
+                                && let Err(e) = set_autostart(on)
+                            {
+                                let now = ctx.input(|i| i.time);
+                                self.notify(format!("Autostart error: {e}"), true, now);
                             }
                         }
                         let go = dialog_buttons(ui, "Load", !presets.is_empty(), &mut done);

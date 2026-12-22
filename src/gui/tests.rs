@@ -456,6 +456,19 @@ fn sample_rate() {
     b.click("Rate");
     b.click("96 kHz");
     b.until(|b| b.app().rate.unwrap().running == Some(96000));
+    b.click("Quantum");
+    b.click("256");
+    b.until(|b| b.app().rate.unwrap().quantum == Some(256));
+}
+
+#[test]
+fn hides_pipewire_controls_without_pipewire() {
+    let mut b = Bench::new(&EVO4);
+    b.until(|b| b.app().is_ready());
+    b.ui.state_mut().as_mut().unwrap().rate = None;
+    b.ui.run_steps(2);
+    assert!(b.ui.query_by_label("Rate").is_none());
+    assert!(b.ui.query_by_label("Quantum").is_none());
 }
 
 #[test]

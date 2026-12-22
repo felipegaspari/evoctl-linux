@@ -1,4 +1,4 @@
-//! JSON presets and mixer shadow state, in `~/.config/audient-evo-py/<device>/`.
+//! JSON presets, mixer shadow state, and session autostart in `$XDG_CONFIG_HOME/evoctl/<device>/`.
 
 use std::fs;
 use std::io::{self, Write};
@@ -8,7 +8,9 @@ use serde_json::{Map, Value, json};
 
 use crate::controller::{Controller, Input, Output, Status, pan_to_lr};
 use crate::device::{DeviceSpec, MIX_MAX, MIX_MIN, Target, source_key};
+use crate::rate::Clock;
 
+const PRESET_VERSION: i64 = 1;
 const MIXER_VERSION: i64 = 2;
 
 /// One mixer channel: an input, or a stereo pair coming from the computer.
@@ -52,6 +54,19 @@ fn flag(value: &Value, key: &str) -> io::Result<Option<bool>> {
         None => Ok(None),
         Some(Value::Bool(b)) => Ok(Some(*b)),
         Some(_) => Err(invalid(format!("{key:?} must be true or false"))),
+    }
+}
+
+fn opt_u32(value: &Value, key: &str) -> io::Result<Option<Option<u32>>> {
+    match value.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+            Some(n) => Ok(Some(if n == 0 { None } else { Some(n) })),
+            None => Err(invalid(format!(
+                "{key:?} must be a positive integer or null"
+            ))),
+        },
     }
 }
 
@@ -232,9 +247,13 @@ pub struct Store(pub PathBuf);
 
 impl Store {
     pub fn user() -> io::Result<Self> {
-        let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
-        let home = home.ok_or_else(|| io::Error::other("HOME is not set"))?;
-        Ok(Self(Path::new(&home).join(".config/audient-evo-py")))
+        let base = xdg_config_home()?;
+        let dir = base.join("evoctl");
+        let legacy = base.join("audient-evo-py");
+        if !dir.exists() && legacy.is_dir() {
+            let _ = copy_dir_all(&legacy, &dir);
+        }
+        Ok(Self(dir))
     }
 
     pub fn dir(&self, spec: &DeviceSpec) -> PathBuf {
@@ -286,21 +305,35 @@ impl Store {
         write_json(&self.mixer_file(spec), &mixer.to_json(spec, true))
     }
 
-    pub fn save(&self, evo: &mut Controller, path: &Path) -> io::Result<()> {
+    pub fn save(&self, evo: &mut Controller, clock: &Clock, path: &Path) -> io::Result<()> {
         let mut data = status_json(&evo.status()?, evo.spec);
+        data.insert("version".into(), PRESET_VERSION.into());
         if let Some(mixer) = self.load_mixer(evo.spec)? {
             data.insert("mixer".into(), mixer.to_json(evo.spec, false));
+        }
+        if let Ok(rate) = clock.get(evo.spec) {
+            data.insert(
+                "pipewire".into(),
+                json!({"rate": rate.forced, "quantum": rate.quantum}),
+            );
         }
         write_json(path, &data.into())
     }
 
     /// Validates the whole file, then applies whatever settings it contains.
-    pub fn load(&self, evo: &mut Controller, path: &Path) -> io::Result<()> {
+    pub fn load(&self, evo: &mut Controller, clock: &Clock, path: &Path) -> io::Result<()> {
         let spec = evo.spec;
         let data = read_json(path)?;
         let context = |e: io::Error| invalid(format!("{}: {e}", path.display()));
 
         let monitor = number(&data, "monitor").map_err(context)?;
+        let (pw_rate, pw_quantum) = match data.get("pipewire") {
+            Some(pw) => (
+                opt_u32(pw, "rate").map_err(context)?,
+                opt_u32(pw, "quantum").map_err(context)?,
+            ),
+            None => (None, None),
+        };
         let loopback = match data.get("loopback") {
             Some(v) if spec.has_loopback => {
                 let source = spec.loopback_keys().iter().position(|k| v == k.as_str());
@@ -374,8 +407,75 @@ impl Store {
             mixer.send(evo, &send)?;
             self.save_mixer(spec, &mixer)?;
         }
+        // PipeWire is optional: skip silently on systems without it.
+        if let Some(rate) = pw_rate {
+            let _ = clock.set(rate);
+        }
+        if let Some(quantum) = pw_quantum {
+            let _ = clock.set_quantum(quantum);
+        }
         Ok(())
     }
+}
+
+fn xdg_config_home() -> io::Result<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(xdg));
+    }
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
+    let home = home.ok_or_else(|| io::Error::other("HOME is not set"))?;
+    Ok(Path::new(&home).join(".config"))
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let target = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_all(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+fn autostart_path() -> io::Result<PathBuf> {
+    Ok(xdg_config_home()?.join("autostart/evoctl.desktop"))
+}
+
+pub fn autostart_enabled() -> bool {
+    autostart_path().is_ok_and(|p| p.exists())
+}
+
+pub fn set_autostart(on: bool) -> io::Result<()> {
+    let path = autostart_path()?;
+    let bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("evoctl"));
+    set_autostart_at(&path, &bin, on)
+}
+
+fn set_autostart_at(path: &Path, bin: &Path, on: bool) -> io::Result<()> {
+    if !on {
+        return match fs::remove_file(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            res => res,
+        };
+    }
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let entry = format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=EVO Control\n\
+         Comment=Load saved Audient EVO settings\n\
+         Exec={} load\n\
+         NoDisplay=true\n\
+         X-GNOME-Autostart-enabled=true\n",
+        bin.display()
+    );
+    fs::write(path, entry)
 }
 
 fn read_json(path: &Path) -> io::Result<Value> {
@@ -396,4 +496,50 @@ fn write_json(path: &Path, data: &Value) -> io::Result<()> {
     writeln!(tmp, "{}", serde_json::to_string_pretty(data)?)?;
     tmp.persist(path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::EVO8;
+    use crate::transport::MemTransport;
+
+    #[test]
+    fn preset_saves_and_loads_pipewire_and_skips_when_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store(dir.path().to_path_buf());
+        let path = store.default_preset(&EVO8);
+        let clock = Clock::memory();
+        let mut evo = Controller::new(&EVO8, Box::new(MemTransport::demo(&EVO8)));
+
+        clock.set(Some(96000)).unwrap();
+        clock.set_quantum(Some(256)).unwrap();
+        store.save(&mut evo, &clock, &path).unwrap();
+
+        clock.set(None).unwrap();
+        clock.set_quantum(None).unwrap();
+        store.load(&mut evo, &clock, &path).unwrap();
+        let state = clock.get(&EVO8).unwrap();
+        assert_eq!(state.forced, Some(96000));
+        assert_eq!(state.quantum, Some(256));
+
+        // Loading on a system without PipeWire must succeed.
+        store.load(&mut evo, &Clock::Unavailable, &path).unwrap();
+    }
+
+    #[test]
+    fn autostart_writes_and_removes_desktop_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("autostart/evoctl.desktop");
+        let bin = Path::new("/usr/local/bin/evoctl");
+
+        set_autostart_at(&path, bin, true).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("Exec=/usr/local/bin/evoctl load"));
+
+        set_autostart_at(&path, bin, false).unwrap();
+        assert!(!path.exists());
+        // Removing again is a no-op.
+        set_autostart_at(&path, bin, false).unwrap();
+    }
 }

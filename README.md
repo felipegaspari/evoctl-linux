@@ -17,7 +17,7 @@ Audient's own software is Windows/macOS only. `evoctl` changes the same settings
 
 - **Inputs**: gain, 48V phantom power, mute, stereo link.
 - **Smartgain** (EVO 8): the device sets input gain while you play, as with its own button.
-- **Sample rate**: 44.1, 48, 88.2 or 96 kHz, through PipeWire.
+- **Sample rate & quantum**: 44.1, 48, 88.2 or 96 kHz and PipeWire quantum (32–2048), hidden automatically if PipeWire is not running.
 - **Mixer**: level, pan, mute and solo per channel. EVO 8 has a separate mix for each output.
 - **Outputs**: volume and mute.
 - **Meters** (EVO 8): level of each input and of the computer, with a red light that stays on after clipping.
@@ -99,7 +99,7 @@ sudo ./kmod/uninstall.sh
 ./uninstall.sh
 ```
 
-Presets stay in `~/.config/audient-evo-py/`.
+Presets stay in `~/.config/evoctl/` (`$XDG_CONFIG_HOME/evoctl/`, migrating existing files from `~/.config/audient-evo-py/`). If a default preset (`config.json`) exists, opening the app loads it automatically.
 
 <details>
 <summary>Advanced: SSH access, EVO 8 channels in PipeWire</summary>
@@ -137,7 +137,7 @@ Each channel has two parts:
 - **Meters**: peak level from -60 to 0 dBFS. On inputs, what is recorded. Click one to clear its red light.
 - **Loopback records**: what apps get on capture channels 5|6.
 - **Smartgain** (EVO 8): choose inputs, press **Start**, play the loudest part. Their gain faders turn amber until it is done. Pressing the button on the device works too.
-- **Rate**: `Auto` lets apps choose. A fixed rate applies when audio starts and lasts until PipeWire restarts.
+- **Rate & Quantum**: `Auto` lets apps choose. A fixed rate or quantum applies through PipeWire and is saved in presets. Both controls are hidden on systems without PipeWire.
 
 ### Two mixes on EVO 8
 
@@ -180,6 +180,9 @@ evoctl set loopback mix1_2         # EVO 8
 evoctl set monitor 50              # EVO 4: 0 = inputs, 100 = computer
 evoctl set rate 96000              # or 44100, 48000, 88200, auto
 evoctl get rate
+evoctl set quantum 256             # 32..2048 or auto
+evoctl get quantum
+evoctl autostart on                # load default preset on login (on|off)
 
 evoctl smartgain input1 input2     # EVO 8: waits, then prints the new gains
 evoctl smartgain --cancel

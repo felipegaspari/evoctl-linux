@@ -9,13 +9,13 @@ use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use serde_json::Value;
 
 use crate::backend::{Backend, describe};
-use crate::config::{Channel, Mixer, Strip, status_json};
+use crate::config::{Channel, Mixer, Strip, autostart_enabled, set_autostart, status_json};
 use crate::controller::{Controller, Phase, Status, db_to_usb};
 use crate::device::{DEVICES, DeviceSpec, EVO8, MIX_MAX, MIX_MIN, Target};
 use crate::device::{VOL_MAX, VOL_MIN};
 use crate::device::{computer_key, pair_label, source_key};
 use crate::diag;
-use crate::rate::{self, RATES};
+use crate::rate::{self, QUANTUMS, RATES};
 
 /// Global options, needed before the device-specific parser can be built.
 #[derive(Debug, Default, PartialEq)]
@@ -136,7 +136,9 @@ fn smartgain_command(spec: &DeviceSpec) -> Command {
 }
 
 pub fn command(spec: &DeviceSpec) -> Command {
-    let mut parameters = vec!["volume", "gain", "mute", "phantom", "link", "rate"];
+    let mut parameters = vec![
+        "volume", "gain", "mute", "phantom", "link", "rate", "quantum",
+    ];
     if spec.has_monitor {
         parameters.push("monitor");
     }
@@ -221,6 +223,11 @@ pub fn command(spec: &DeviceSpec) -> Command {
         )
         .subcommand(mixer_command(spec))
         .subcommands(spec.has_smartgain.then(|| smartgain_command(spec)))
+        .subcommand(
+            Command::new("autostart")
+                .about("Load the default preset when your session starts.")
+                .arg(Arg::new("state").value_parser(PossibleValuesParser::new(["on", "off"]))),
+        )
         .subcommand(Command::new("diag").about("Print system and device info for bug reports."))
 }
 
@@ -250,16 +257,16 @@ pub fn run(args: &[String], backend: &Backend, out: &mut dyn Write) -> Option<u8
         Err(msg) => return usage(cmd.error(ErrorKind::ValueValidation, msg)),
     };
 
-    let result = if let Action::Diag = action {
-        diag::print(backend, out).map_err(|e| e.to_string())
-    } else {
-        resolved
+    let result = match action {
+        Action::Diag => diag::print(backend, out).map_err(|e| e.to_string()),
+        Action::Autostart(state) => autostart_cmd(state, out).map_err(|e| e.to_string()),
+        action => resolved
             .and_then(|spec| Ok(Controller::new(spec, backend.connect(spec)?)))
             .map_err(|p| format!("{}. {}", p.title(), p.hint()))
             .and_then(|mut evo| {
                 let done = action.run(&mut evo, backend, out);
                 done.map_err(|e| describe(&e))
-            })
+            }),
     };
     Some(match result {
         Ok(()) => 0,
@@ -281,6 +288,8 @@ enum Param {
     Loopback,
     /// Through PipeWire. Value 0 = automatic.
     Rate,
+    /// Through PipeWire. Value 0 = automatic.
+    Quantum,
 }
 
 enum Action {
@@ -295,6 +304,7 @@ enum Action {
     },
     Save(Option<PathBuf>),
     Load(Option<PathBuf>),
+    Autostart(Option<bool>),
     Diag,
 }
 
@@ -326,6 +336,7 @@ impl Param {
             "link" => Self::Link(input.ok_or_else(missing)? / 2),
             "loopback" => Self::Loopback,
             "rate" => Self::Rate,
+            "quantum" => Self::Quantum,
             _ => Self::Monitor,
         })
     }
@@ -357,6 +368,14 @@ impl Param {
                     let rate = text.parse::<u32>().ok().filter(|r| RATES.contains(r));
                     let msg = "Rate must be 44100, 48000, 88200, 96000 or auto.";
                     rate.map(f64::from).ok_or(msg.into())
+                }
+            },
+            Self::Quantum => match text {
+                "auto" | "0" => Ok(0.0),
+                _ => {
+                    let q = text.parse::<u32>().ok().filter(|q| QUANTUMS.contains(q));
+                    let msg = "Quantum must be 32, 64, 128, 256, 512, 1024, 2048 or auto.";
+                    q.map(f64::from).ok_or(msg.into())
                 }
             },
             Self::Monitor => {
@@ -393,6 +412,7 @@ impl Action {
                 ("follow", args) => Self::Follow(args.get_one::<String>("value").unwrap() == "1"),
                 (key, args) => Self::Mixer(Edit::parse(spec, key, args)?),
             },
+            "autostart" => Self::Autostart(args.get_one::<String>("state").map(|s| s == "on")),
             _ => Self::Diag,
         })
     }
@@ -426,12 +446,12 @@ impl Action {
             Self::Status { json: false } => write_status(&evo.status()?, spec, out),
             Self::Save(path) => {
                 let path = path.unwrap_or_else(|| store.default_preset(spec));
-                store.save(evo, &path)?;
+                store.save(evo, &backend.clock, &path)?;
                 writeln!(out, "Config saved to {}", path.display())
             }
             Self::Load(path) => {
                 let path = path.unwrap_or_else(|| store.default_preset(spec));
-                store.load(evo, &path)?;
+                store.load(evo, &backend.clock, &path)?;
                 writeln!(out, "Config loaded and applied.")
             }
             Self::Mixer(edit) => edit.run(evo, backend, out),
@@ -442,7 +462,7 @@ impl Action {
                 commit(evo, backend, &old, &mixer, Vec::new())?;
                 writeln!(out, "[SET] Mixer follow: {}", on_off(on))
             }
-            Self::Diag => unreachable!("handled before opening the device"),
+            Self::Autostart(_) | Self::Diag => unreachable!("handled before opening the device"),
         }
     }
 }
@@ -608,6 +628,11 @@ fn get(
             let forced = rate.forced.map_or("auto".into(), rate::label);
             writeln!(out, "[GET] Rate: {forced} ({running})")
         }
+        Param::Quantum => {
+            let rate = backend.clock.get(spec)?;
+            let q = rate.quantum.map_or("auto".into(), |q| q.to_string());
+            writeln!(out, "[GET] Quantum: {q}")
+        }
         Param::Volume(pair) => {
             let pair = pair.unwrap_or(0);
             let db = evo.volume(pair)?;
@@ -649,6 +674,16 @@ fn get(
     }
 }
 
+fn autostart_cmd(state: Option<bool>, out: &mut dyn Write) -> io::Result<()> {
+    match state {
+        Some(on) => {
+            set_autostart(on)?;
+            writeln!(out, "[SET] Autostart: {}", on_off(on))
+        }
+        None => writeln!(out, "[GET] Autostart: {}", on_off(autostart_enabled())),
+    }
+}
+
 fn link_name(pair: usize) -> String {
     format!("input{}+{}", pair * 2 + 1, pair * 2 + 2)
 }
@@ -669,6 +704,12 @@ fn set(
             backend.clock.set(rate)?;
             let text = rate.map_or("auto".into(), rate::label);
             writeln!(out, "[SET] Rate: {text}, applied when audio starts")
+        }
+        Param::Quantum => {
+            let q = Some(value as u32).filter(|q| *q > 0);
+            backend.clock.set_quantum(q)?;
+            let text = q.map_or("auto".into(), |q| q.to_string());
+            writeln!(out, "[SET] Quantum: {text}")
         }
         Param::Volume(pair) => {
             let pairs = pair.map_or(0..spec.num_output_pairs, |p| p..p + 1);

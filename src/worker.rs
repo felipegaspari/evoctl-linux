@@ -47,6 +47,8 @@ pub enum Cmd {
     StopSmartgain,
     /// `None`: PipeWire picks it.
     Rate(Option<u32>),
+    /// `None`: PipeWire picks it.
+    Quantum(Option<u32>),
 }
 
 impl Cmd {
@@ -55,6 +57,7 @@ impl Cmd {
         match (self, later) {
             (Cmd::Monitor(_), Cmd::Monitor(_))
             | (Cmd::Rate(_), Cmd::Rate(_))
+            | (Cmd::Quantum(_), Cmd::Quantum(_))
             | (Cmd::Loopback(_), Cmd::Loopback(_))
             | (Cmd::Mixer(_), Cmd::Mixer(_)) => true,
             (Cmd::Volume(a, _), Cmd::Volume(b, _)) | (Cmd::Gain(a, _), Cmd::Gain(b, _)) => a == b,
@@ -444,6 +447,12 @@ impl State {
                 }
                 return self.read_rate();
             }
+            Cmd::Quantum(quantum) => {
+                if let Err(e) = self.backend.clock.set_quantum(quantum) {
+                    self.message(format!("Cannot change the quantum: {e}"), true);
+                }
+                return self.read_rate();
+            }
             _ => {}
         }
         let Some(link) = &mut self.link else { return };
@@ -467,14 +476,15 @@ impl State {
                     link.dirty.get_or_insert_with(Instant::now);
                 })
             }
-            Cmd::Save(path) => self.backend.store.save(evo, path),
-            Cmd::Load(path) => self.backend.store.load(evo, path),
+            Cmd::Save(path) => self.backend.store.save(evo, &self.backend.clock, path),
+            Cmd::Load(path) => self.backend.store.load(evo, &self.backend.clock, path),
             Cmd::Smartgain(inputs) if evo.spec.has_smartgain => evo.start_smartgain(inputs),
             Cmd::StopSmartgain if evo.spec.has_smartgain => evo.stop_smartgain(),
             Cmd::Monitor(_)
             | Cmd::Loopback(_)
             | Cmd::Select(_)
             | Cmd::Rate(_)
+            | Cmd::Quantum(_)
             | Cmd::Smartgain(_)
             | Cmd::StopSmartgain => Ok(()),
         };
@@ -510,6 +520,7 @@ impl State {
         }
         if matches!(cmd, Cmd::Load(_)) {
             self.reload_mixer();
+            self.read_rate();
         }
     }
 }
