@@ -1,85 +1,120 @@
-# audient-evo-py
+# evoctl-linux
 
-Audient EVO (4/8) Linux controller.
+Control Audient **EVO 4** and **EVO 8** audio interfaces from Linux: a graphical app and a command line in one binary.
 
-Audient software is Win/macOS only. `evoctl` implements the same controls for Linux without interrupting audio flow: a graphical interface and a CLI in one native binary.
+Audient's own software is Windows/macOS only. `evoctl` changes the same settings over USB while audio keeps playing.
 
-**How?** A small kernel module `evo_raw` binds EVO's unused DFU interface to obtain device handle without detaching `snd-usb-audio`.
+![evoctl with an EVO 8](screenshots/evo8.png)
 
-| EVO 4 | EVO 8 |
-|-------|-------|
-| ![EVO 4](screenshots/evo4.png) | ![EVO 8](screenshots/evo8.png) |
+<details>
+<summary>EVO 4 screenshot</summary>
 
-## Requirements
+![evoctl with an EVO 4](screenshots/evo4.png)
 
-- `snd-usb-audio` (standard linux kernel audio)
-- `linux-headers` (kernel header files) and `make` - to build kernel module
-- `dkms` (Dynamic Kernel Module Support) - optional but without it the module stops loading after a kernel update until reinstalled with kmod/install.sh
-- `cargo` (Rust >= 1.95) - to build `evoctl`
+</details>
+
+## Features
+
+- **Inputs**: gain, 48V phantom power, mute, stereo link.
+- **Mixer**: level, pan, mute and solo per channel. EVO 8 has a separate mix for each output.
+- **Outputs**: volume and mute.
+- **Meters** (EVO 8): level of each input and of the computer, with a red light that stays on after clipping.
+- **Loopback** (EVO 8): choose what apps record from the loopback channels.
+- **Monitor mix** (EVO 4): blend of inputs and computer.
+- **Presets**: save and load, or load automatically when the device is connected.
+- **Follows the hardware**: changes made on the device show up in the app.
+- **Keyboard** control for everything on the screen.
+
+## Device support
+
+| | EVO 4 | EVO 8 |
+|---|---|---|
+| Gain, 48V, mute, volume, presets | not tested yet with this version | tested |
+| Stereo link | not tested yet | tested |
+| Mixer | not tested yet with this version | tested with computer channels; input faders not measured yet |
+| Loopback source | - | tested |
+| Meters | off, not tested | tested; clip light only in simulation |
+| Monitor mix | not tested yet with this version | - |
+
+The EVO 4 protocol was tested with the [Python project](#credits) this one is based on.
+
+Not included: Smartgain, sample rate selection.
+
+Own an EVO 4? Reports are welcome in the [issues](https://github.com/felipegaspari/evoctl-linux/issues). For EVO 8, see the [testing guide](dev/EVO8-TESTING.md).
 
 ## Install
 
-### evoctl
+### 1. Requirements
+
+- [Rust](https://rustup.rs) 1.95 or newer
+- a C compiler and `make`
+- headers for your kernel
+- `dkms`, recommended: rebuilds the kernel module after each kernel update
 
 ```bash
-./install.sh   # no sudo
+# Arch
+sudo pacman -S --needed rust base-devel dkms linux-headers
+
+# Debian, Ubuntu. Install Rust from https://rustup.rs if the packaged one is too old
+sudo apt install build-essential dkms linux-headers-$(uname -r)
 ```
 
-Builds the binary and installs for the current user:
-- `~/.local/bin/evoctl`
-- `EVO Control` launcher and icon
+On Arch, the headers must match your kernel: `linux-lts-headers`, `linux-zen-headers`, `linux-cachyos-headers`...
 
-Coming from the Python version: run `pipx uninstall audient-evo` first. Saved
-configs are kept and still work.
-
-### Kernel module
-
-Builds and installs kernel module, adds udev rule, loads the module.
-
-Optional steps (prompted by install.sh):
-- Install using DKMS (to auto-rebuild after kernel update)
-- Setup systemd service for automatic config loading (e.g. system start, device reconnect).
+### 2. App and kernel module
 
 ```bash
-sudo ./kmod/install.sh
+git clone https://github.com/felipegaspari/evoctl-linux.git
+cd evoctl-linux
+./install.sh              # app, no sudo
+sudo ./kmod/install.sh    # kernel module
 ```
 
-Access to `/dev/evo*`: granted to the user logged in at the machine (`uaccess`).
-For SSH or headless use, add a rule for your own group, e.g.
-`/etc/udev/rules.d/71-evo-group.rules`:
+- `install.sh` installs `~/.local/bin/evoctl` and an **EVO Control** entry in the application menu.
+- `kmod/install.sh` asks for your device, and whether to load your saved settings each time it is connected.
+
+### Try it without a device
+
+```bash
+evoctl --demo --device evo8
+```
+
+### Update
+
+```bash
+git pull
+./install.sh
+```
+
+Run `sudo ./kmod/install.sh` again only if `kmod/` changed.
+
+### Uninstall
+
+```bash
+sudo ./kmod/uninstall.sh
+./uninstall.sh
+```
+
+Presets stay in `~/.config/audient-evo-py/`.
+
+<details>
+<summary>Advanced: SSH access, EVO 8 channels in PipeWire, 96 kHz</summary>
+
+**SSH or headless use.** Only the user logged in at the machine can open `/dev/evo*`. To allow a group, create `/etc/udev/rules.d/71-evo-group.rules`:
 
 ```
 SUBSYSTEM=="misc", KERNEL=="evo[48]", GROUP="audio", MODE="0660"
 ```
 
-### WirePlumber config
+**EVO 8 channels.** PipeWire sees one 6-channel device. A [reference config](dev/wireplumber/README.md) splits it into stereo outputs and inputs. EVO 4 needs nothing with `alsa-ucm-conf` 1.2.16 or newer.
 
-EVO 4 needs none - covered by `alsa-ucm-conf >= 1.2.16`. An EVO 8 reference
-config lives under [dev/wireplumber/](dev/wireplumber/README.md).
+**96 kHz.** PipeWire uses 48 kHz by default. See [changing the allowed sample rates](https://wiki.archlinux.org/title/PipeWire#Changing_the_allowed_sample_rate(s)) in the Arch wiki.
 
-### 96 kHz playback
+</details>
 
-PipeWire defaults to 48 kHz; to allow native 96 kHz, follow [Arch wiki -
-PipeWire: Changing the allowed sample rate(s)](https://wiki.archlinux.org/title/PipeWire#Changing_the_allowed_sample_rate(s)).
+## Using the app
 
-## Uninstall
-
-```bash
-# Kernel module
-sudo ./kmod/uninstall.sh
-
-# evoctl
-./uninstall.sh
-```
-
-## Usage
-
-### Graphical interface
-
-```bash
-evoctl                             # or "EVO Control" in the application menu
-evoctl --demo --device evo8        # try it without hardware
-```
+Open **EVO Control** from the menu, or run `evoctl`.
 
 - Drag a fader or use the wheel. A click alone never moves it.
 - Click a value to type it.
@@ -92,22 +127,24 @@ Each channel has two parts:
 | Top (inputs) | Gain, 48V, Mute | the recording and the mix |
 | Bottom | Pan, fader, `M` mute, `S` solo | only what you hear in that mix |
 
-- **Meters**: peak level, -60 to 0 dBFS, EVO 8 only. Inputs show what is recorded, after Gain.
-  Grey while the input is muted.
-- **Red light** at the end of a meter: it clipped. Stays on until you click it.
-- **Output** faders: final volume of the speakers or headphones.
 - **Computer** channels: what apps play. `1|2` is the default, normally at 0 dB.
-- **Link**: inputs 1+2 or 3+4 become one stereo channel, input 1 left and input 2 right.
-- **Loopback records** (EVO 8): what apps get on capture channels 5|6.
-- **Monitor mix** (EVO 4): blend of inputs and computer in the output.
+- **Output** faders: final volume of speakers or headphones.
+- **Link**: inputs 1+2 or 3+4 become one stereo channel.
+- **Meters**: peak level from -60 to 0 dBFS. On inputs, what is recorded. Click one to clear its red light.
+- **Loopback records**: what apps get on capture channels 5|6.
 
-EVO 8 has two mixes, one per output. For example, more voice for the singer:
+### Two mixes on EVO 8
 
-1. `Mix for: Output 1|2`: your mix.
+Each output plays its own mix. For example, more voice for a singer on output 3|4:
+
+1. `Mix for: Output 1|2`: set what you hear.
 2. `Mix for: Output 3|4`: raise `Input 1`, lower `Computer 1|2`.
-3. `3|4 same as 1|2`: both outputs play the first mix. Off: 3|4 gets its own back.
 
-On EVO 4 the mix is only heard in the loopback recording.
+Turn on `3|4 same as 1|2` to hear the first mix on both. Turn it off and 3|4 gets its own back.
+
+On EVO 4 the mix is only heard in the loopback recording. Use **Monitor mix** for what you hear.
+
+### Keyboard
 
 | Key | Action |
 |-----|--------|
@@ -121,82 +158,83 @@ On EVO 4 the mix is only heard in the loopback recording.
 | `Ctrl+S` / `Ctrl+O` | save / load preset |
 | `q` | quit |
 
-### CLI
+## Command line
 
 ```bash
-evoctl set volume -20             # output volume in dB
-evoctl get volume                 # output volume in dB
-evoctl set gain 50 -t input1
-evoctl set mute 1 -t output
-evoctl set phantom 1 -t input1
-evoctl set monitor 50              # EVO 4 only - 0=input, 100=playback
-evoctl mixer input1 --volume -6 --pan 0
-evoctl mixer input1 --mute 1       # only in the mix; keeps the volume
-evoctl mixer input1 --solo 1
-evoctl mixer computer1_2 --volume 0
-evoctl set link 1 -t input1        # stereo-link inputs 1+2
-evoctl set loopback mix1_2         # EVO 8 only
-evoctl mixer computer3_4 --volume 0 --mix-output 1  # EVO 8 only
-evoctl mixer follow 1              # EVO 8 only - 3|4 same as 1|2
-evoctl status
-evoctl save
+evoctl status                      # everything; add -f json for scripts
+evoctl get volume
+evoctl set volume -20              # dB, every output
+evoctl set volume -20 -t output2   # EVO 8, only output 3|4
+evoctl set gain 30 -t input1
+evoctl set mute 1 -t input1
+evoctl set phantom 1 -t input1     # 48V
+evoctl set link 1 -t input1        # inputs 1+2
+evoctl set loopback mix1_2         # EVO 8
+evoctl set monitor 50              # EVO 4: 0 = inputs, 100 = computer
+
+evoctl save                        # default preset, or give a path
 evoctl load
-evoctl --help
-evoctl --device evo4 --help
-evoctl --device evo8 --help
-evoctl --device evo8 set volume -20  # when multiple devices connected
-evoctl diag                        # system info for bug reports
 ```
 
-Use `--device evo4` or `--device evo8` when more than one EVO is connected.
-Use `-t` to target specific controls (for example `-t input3`, `-t output2`).
-Volume and gain values are dB. Direct monitor is percent-like, from 0=input to
-100=playback. See `evoctl --help` for all options.
-
 Mixer:
-- Write-only on the device, so levels are auto-saved to `~/.config/audient-evo-py/`.
+
+```bash
+evoctl mixer computer1_2 --volume 0
+evoctl mixer input1 --volume -6 --pan 0
+evoctl mixer input1 --mute 1       # keeps the volume
+evoctl mixer input1 --solo 1
+evoctl mixer input1 --volume -3 --mix-output 1   # EVO 8, mix 3|4
+evoctl mixer follow 1              # EVO 8, 3|4 same as 1|2
+```
+
 - Options left out keep their value.
-- `computer1_2`, `computer3_4`, `computer5_6`: what apps play. `output1_2`... also work.
-- `--mix-output`: EVO 4 has `0=MIX 3|4`; EVO 8 has `0=MIX 1|2` and `1=MIX 3|4`.
+- With both devices connected, add `--device evo4` or `--device evo8`.
+- The device cannot report its mixer levels, so `evoctl` remembers the last ones it sent. Set a volume first; pan, mute and solo work after that.
 
-Presets (`evoctl save`, `evoctl load`, or the Save and Load buttons) store
-everything except solo.
+`evoctl --help` lists the options for your device.
 
-## Design
+## Troubleshooting
 
-See [DESIGN.md](dev/DESIGN.md) for architecture, protocol, and USB entity details.
+| Problem | Try |
+|---------|-----|
+| "Kernel module not loaded" | `sudo ./kmod/install.sh`. Without `dkms`, repeat after each kernel update. With Secure Boot, the module may need to be signed. |
+| "No permission to open /dev/evo..." | Reconnect the device. Over SSH, see *Advanced* above. |
+| Linked inputs record silence with mute off | Mute, wait a second, unmute. It is a device bug; `evoctl` avoids it, other software may not. |
+| "These levels are not the real ones" | Normal the first time. Set your levels, or press **Send these levels**. |
 
-## Tests
+For anything else, open an [issue](https://github.com/felipegaspari/evoctl-linux/issues) with the output of `evoctl diag`.
+
+## How it works
+
+The Linux audio driver owns the device, so other programs cannot send it settings. `evo_raw`, a small kernel module, attaches to the unused firmware-update (DFU) interface and passes control messages through. Audio is not interrupted.
+
+- [Design and USB protocol](dev/DESIGN.md)
+- [EVO 8 details](dev/evo8-implementation.md)
+
+## Development
 
 | Command | Needs |
 |---------|-------|
 | `cargo test` | nothing; hardware tests are skipped |
-| `cargo test --test hardware -- --ignored --test-threads=1 --skip phantom` | connected EVO, kernel module; settings are restored |
-| `cargo test --test hardware -- --ignored --test-threads=1 phantom` | same, and a safe phantom-power setup |
+| `cargo test --test hardware -- --ignored --test-threads=1 --skip phantom` | connected EVO and kernel module; settings are restored |
+| `cargo test --test hardware -- --ignored --test-threads=1 phantom` | same, and nothing connected that 48V could damage |
+| `cargo run --example screenshots` | a desktop session |
 
-Screenshots: `cargo run --example screenshots`.
+## Credits
 
-## Related Projects
+Based on [audient-evo-py](https://github.com/vanzaho/audient-evo-py) by Ivan Hazucha: the kernel module and much of the USB protocol come from there.
 
-Partially working, with quirks, written for other platforms, ... - very helpful nonetheless.
+Other projects that helped:
+[Evo4mixer](https://github.com/subsubl/Evo4mixer),
+[audient-evo-linux-tools](https://github.com/vijay-prema/audient-evo-linux-tools),
+[evoctl](https://github.com/soerenbnoergaard/evoctl),
+[MixiD](https://github.com/TheOnlyJoey/MixiD),
+[alsa-audient-id14](https://github.com/charlesmulder/alsa-audient-id14),
+[mymixer](https://github.com/r00tman/mymixer),
+[audient-evo8-rp2350](https://github.com/hoskere/audient-evo8-rp2350-arduino).
 
-- [subsubl/Evo4mixer](https://github.com/subsubl/Evo4mixer)
-- [vijay-prema/audient-evo-linux-tools](https://github.com/vijay-prema/audient-evo-linux-tools/tree/main)
-- [soerenbnoergaard/evoctl](https://github.com/soerenbnoergaard/evoctl)
-- [TheOnlyJoey/MixiD](https://github.com/TheOnlyJoey/MixiD)
-- [charlesmulder/alsa-audient-id14](https://github.com/charlesmulder/alsa-audient-id14)
-- [r00tman/mymixer](https://github.com/r00tman/mymixer)
-- [hoskere/audient-evo8-rp2350](https://github.com/hoskere/audient-evo8-rp2350-arduino/tree/main)
-
-## Notice
-
-Tested with hardware:
-- EVO 8: volume, gain, mute, 48V, link, loopback, meters, save/load. Mixer measured on mix 3|4 through loopback: fader, pan, mute, solo. Input faders still need testing - see [dev/EVO8-TESTING.md](dev/EVO8-TESTING.md) if you can help.
-- EVO 4: protocol fully tested with the earlier Python version, not yet with this one. Stereo link is untested there, and meters are off.
-
-Open an issue if you own an EVO device and are willing to cooperate.
-
+Not affiliated with or endorsed by Audient.
 
 ## License
 
-Public domain. Free for all. Give credit as you see fit :-). See [LICENSE](LICENSE).
+Public domain. See [LICENSE](LICENSE).
